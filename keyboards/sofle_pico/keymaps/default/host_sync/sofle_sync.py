@@ -14,12 +14,15 @@ import argparse
 import ctypes
 import glob
 import json
+import logging
+import logging.handlers
 import os
 import select
 import struct
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,6 +70,33 @@ AUDIO_ROLE_MAP: Dict[str, int] = {
 
 RESCAN_INTERVAL_S = 1.5
 PING_INTERVAL_S = 0.75
+RECOVERY_BACKOFF_INITIAL_S = 2.0
+RECOVERY_BACKOFF_MAX_S = 30.0
+DEFAULT_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sofle_sync.log")
+
+
+def _configure_file_logger(log_path: Optional[str]) -> Optional[logging.Logger]:
+    """Create a rotating file logger when running headless or --log-file is set."""
+    if not log_path:
+        return None
+    log_dir = os.path.dirname(os.path.abspath(log_path))
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+    logger = logging.getLogger(f"sofle_sync.{os.path.abspath(log_path)}")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+        h.close()
+    handler = logging.handlers.RotatingFileHandler(
+        log_path,
+        maxBytes=512 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    logger.addHandler(handler)
+    return logger
 
 
 def build_ping_packet(
@@ -785,8 +815,10 @@ class BridgeCoordinator:
         self,
         verbose: bool = False,
         action_handler: Optional[Callable[[str, int, int], None]] = None,
+        logger: Optional[logging.Logger] = None,
     ) -> None:
         self.verbose = verbose
+        self.logger = logger
         self.action_handler = action_handler
         self.lock = threading.RLock()
         self.devices: Dict[str, object] = {}
@@ -797,8 +829,18 @@ class BridgeCoordinator:
         self.host_audio_state: int = HOST_AUDIO_UNKNOWN
 
     def _log(self, msg: str) -> None:
-        if self.verbose:
-            print(f"[sofle-sync] {msg}", flush=True)
+        line = f"[sofle-sync] {msg}"
+        if self.verbose and sys.stdout is not None:
+            print(line, flush=True)
+        if self.logger is not None:
+            self.logger.info(line)
+
+    def close_all(self) -> None:
+        """Close all tracked device handles so a backend retry starts clean."""
+        with self.lock:
+            keys = list(self.devices.keys())
+        for key in keys:
+            self.unregister_device(key)
 
     def _send(self, key: str, payload: bytes) -> bool:
         dev = self.devices.get(key)
@@ -1643,7 +1685,7 @@ def discover_win32_hid_devices(apis: Win32HidApis) -> List[Tuple[str, int, int]]
             ):
                 continue
 
-            device_path = bytes(buf[4 : req_size.value]).decode("utf-16-le").split("\x00", 1)[0]
+            device_path = bytes(buf[4 : req_size.value]).decode("utf-16-le", errors="ignore").split("\x00", 1)[0]
             lens = _probe_win32_device(apis, device_path)
             if lens is not None:
                 results.append((device_path, lens[0], lens[1]))
@@ -2033,6 +2075,39 @@ def run_hidapi(coord: BridgeCoordinator) -> None:
         time.sleep(0.1)
 
 
+def run_backend_with_recovery(
+    backend_fn: Callable[[BridgeCoordinator], None],
+    coord: BridgeCoordinator,
+    max_attempts: Optional[int] = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """Run a blocking HID backend loop, logging and retrying on unexpected errors."""
+    backoff = RECOVERY_BACKOFF_INITIAL_S
+    attempts = 0
+    while max_attempts is None or attempts < max_attempts:
+        attempts += 1
+        start = time.monotonic()
+        try:
+            backend_fn(coord)
+            return
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            elapsed = time.monotonic() - start
+            if elapsed >= 60.0:
+                backoff = RECOVERY_BACKOFF_INITIAL_S
+            coord._log(f"Backend error ({exc!r}); restarting in {backoff:.1f}s")
+            if coord.logger is not None:
+                coord.logger.error(traceback.format_exc().rstrip())
+            elif coord.verbose and sys.stderr is not None:
+                traceback.print_exc(file=sys.stderr)
+            coord.close_all()
+            if max_attempts is not None and attempts >= max_attempts:
+                raise
+            sleep_fn(backoff)
+            backoff = min(backoff * 2.0, RECOVERY_BACKOFF_MAX_S)
+
+
 def resolve_backend(backend: str, platform: Optional[str] = None) -> str:
     if backend != "auto":
         return backend
@@ -2053,6 +2128,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="HID backend (default: hidraw on Linux, win32 on Windows, hidapi on macOS)",
     )
     parser.add_argument("--verbose", "-v", action="store_true", help="Log pairing and hotplug events")
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        help="Path to rotating log file (auto-enabled under pythonw.exe; pass '' to disable)",
+    )
     parser.add_argument("--ha-config", default=None, help="Path to ha_config.json override")
     parser.add_argument("--ha-url", default=None, help="Home Assistant base URL override")
     parser.add_argument("--ha-webhook-id", default=None, help="Home Assistant webhook ID override")
@@ -2130,19 +2210,37 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     backend = resolve_backend(args.backend)
 
-    coord = BridgeCoordinator(verbose=args.verbose, action_handler=router.dispatch_async)
+    effective_log_path: Optional[str]
+    if args.log_file is not None:
+        effective_log_path = args.log_file or None
+    elif sys.stdout is None or sys.stderr is None:
+        effective_log_path = DEFAULT_LOG_PATH
+    else:
+        effective_log_path = None
+    file_logger = _configure_file_logger(effective_log_path)
+
+    coord = BridgeCoordinator(
+        verbose=args.verbose,
+        action_handler=router.dispatch_async,
+        logger=file_logger,
+    )
     audio_dispatcher.set_state_callback(coord.set_host_audio_state)
     audio_dispatcher.start_state_monitor()
-    if args.verbose:
-        print(f"[sofle-sync] Starting on {sys.platform} using '{backend}' backend", flush=True)
+    start_msg = f"[sofle-sync] Starting on {sys.platform} using '{backend}' backend"
+    if args.verbose and sys.stdout is not None:
+        print(start_msg, flush=True)
+    if file_logger is not None:
+        file_logger.info(start_msg)
 
+    backend_fn = (
+        run_linux_hidraw
+        if backend == "hidraw"
+        else run_win32_hid
+        if backend == "win32"
+        else run_hidapi
+    )
     try:
-        if backend == "hidraw":
-            run_linux_hidraw(coord)
-        elif backend == "win32":
-            run_win32_hid(coord)
-        else:
-            run_hidapi(coord)
+        run_backend_with_recovery(backend_fn, coord)
     except KeyboardInterrupt:
         return 0
     return 0

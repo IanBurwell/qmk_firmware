@@ -3,10 +3,53 @@ set -euo pipefail
 
 INSTALL_DIR="${SOFLE_SYNC_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/sofle-pico-sync}"
 BASE_URL="${SOFLE_SYNC_BASE_URL:-https://raw.githubusercontent.com/IanBurwell/qmk_firmware/ib-sofle-pico/keyboards/sofle_pico/keymaps/default/host_sync}"
-BASE_URL="${BASE_URL%/}"
+SOURCE_DIR="${SOFLE_SYNC_SOURCE_DIR:-}"
+USE_LOCAL=0
 SKIP_UDEV="${SOFLE_SYNC_SKIP_UDEV:-0}"
 SKIP_SYSTEMD="${SOFLE_SYNC_SKIP_SYSTEMD:-0}"
 OS_NAME="$(uname -s)"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --local)
+            USE_LOCAL=1
+            shift
+            ;;
+        --source-dir)
+            [[ $# -ge 2 ]] || { echo "[sofle-sync] ERROR: --source-dir requires a path." >&2; exit 1; }
+            SOURCE_DIR="$2"
+            shift 2
+            ;;
+        --install-dir)
+            [[ $# -ge 2 ]] || { echo "[sofle-sync] ERROR: --install-dir requires a path." >&2; exit 1; }
+            INSTALL_DIR="$2"
+            shift 2
+            ;;
+        --base-url)
+            [[ $# -ge 2 ]] || { echo "[sofle-sync] ERROR: --base-url requires a URL." >&2; exit 1; }
+            BASE_URL="$2"
+            shift 2
+            ;;
+        *)
+            echo "[sofle-sync] ERROR: Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+BASE_URL="${BASE_URL%/}"
+
+if [[ -z "$SOURCE_DIR" && "$USE_LOCAL" == "1" ]]; then
+    if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "/tmp/s.sh" ]]; then
+        echo "[sofle-sync] ERROR: --local requires running install.sh directly from a local checkout; pass --source-dir <dir> otherwise." >&2
+        exit 1
+    fi
+    SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+
+if [[ -n "$SOURCE_DIR" && ! -d "$SOURCE_DIR" ]]; then
+    echo "[sofle-sync] ERROR: Local source directory not found: $SOURCE_DIR" >&2
+    exit 1
+fi
 
 TMP_DIR="$(mktemp -d)"
 SCRIPT_PATH="${BASH_SOURCE[0]:-}"
@@ -54,6 +97,9 @@ sha256_file() {
 
 echo "[sofle-sync] Installing/updating Sofle Pico sync service in $INSTALL_DIR"
 echo "[sofle-sync] Using Python: $PYTHON_BIN"
+if [[ -n "$SOURCE_DIR" ]]; then
+    echo "[sofle-sync] Source: $SOURCE_DIR (local)"
+fi
 
 mkdir -p "$INSTALL_DIR"
 
@@ -72,7 +118,16 @@ CACHE_BUST="$(date +%s)"
 for file in "${FILES[@]}"; do
     tmp_file="$TMP_DIR/$file"
     dest_file="$INSTALL_DIR/$file"
-    fetch_file "${BASE_URL}/${file}?cb=${CACHE_BUST}" "$tmp_file"
+    if [[ -n "$SOURCE_DIR" ]]; then
+        src_file="$SOURCE_DIR/$file"
+        if [[ ! -f "$src_file" ]]; then
+            echo "[sofle-sync] ERROR: Missing local file '$file' in '$SOURCE_DIR'." >&2
+            exit 1
+        fi
+        cp "$src_file" "$tmp_file"
+    else
+        fetch_file "${BASE_URL}/${file}?cb=${CACHE_BUST}" "$tmp_file"
+    fi
     new_hash="$(sha256_file "$tmp_file")"
     if [[ ! -f "$dest_file" ]]; then
         mv "$tmp_file" "$dest_file"

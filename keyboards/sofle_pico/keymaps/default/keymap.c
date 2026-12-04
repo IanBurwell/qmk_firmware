@@ -160,14 +160,14 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
                             _______,  _______,  _______,  _______,  _______,        _______,  _______,  _______,  _______,  _______
     ),
     [_RAISE] = LAYOUT(
-        _______,  _______,  _______,  _______,  _______,  _______,                            _______,  _______,  _______,  _______,  _______,  _______,
+        _______,  _______,  _______,  _______,  _______,  _______,                            _______,  _______,  _______,  _______,  _______,  HOST_SYNC_SETUP,
         _______,  KC_INS,   KC_PSCR,  KC_APP,   KC_CAPS,  A(KC_F4),                           KC_HOME,  C(KC_LEFT), KC_UP,  C(KC_RGHT), KC_END, C(KC_BSPC),
         _______,  G(KC_1),  G(KC_2),  G(KC_3),  G(KC_4),  KC_CALC,                            KC_PGUP,  KC_LEFT,  KC_DOWN,  KC_RGHT,  KC_BSPC,  KC_DEL,
         _______,  C(KC_Z),  C(KC_X),  C(KC_C),  C(KC_V),  G(KC_DOT), _______,       _______,  KC_PGDN,  KC_MPRV,  KC_MPLY,  KC_MNXT,  XXXXXXX,  _______,
                             _______,  _______,  _______,  _______,  _______,        _______,  _______,  _______,  _______,  _______
     ),
     [_ADJUST] = LAYOUT(
-        QK_BOOT,  HOST_SYNC_SETUP, XXXXXXX,  XXXXXXX,  XXXXXXX,  XXXXXXX,                      RM_HUED,  RM_HUEU,  RM_SATD,  RM_SATU,  XXXXXXX,  XXXXXXX,
+        QK_BOOT,  XXXXXXX,  XXXXXXX,  XXXXXXX,  XXXXXXX,  XXXXXXX,                            RM_HUED,  RM_HUEU,  RM_SATD,  RM_SATU,  XXXXXXX,  XXXXXXX,
         XXXXXXX,  XXXXXXX,  XXXXXXX,  XXXXXXX,  XXXXXXX,  XXXXXXX,                            RM_NEXT,  RM_VALD,  RM_VALU,  RM_TOGG,  RM_SPDU,  XXXXXXX,
         XXXXXXX,  XXXXXXX,  XXXXXXX,  WIN_AUD_SWP, HA_HEX_TOGG, XXXXXXX,                      RM_PREV,  KC_VOLD,  KC_MUTE,  KC_VOLU,  RM_SPDD,  XXXXXXX,
         XXXXXXX,  XXXXXXX,  XXXXXXX,  XXXXXXX,  XXXXXXX,  XXXXXXX,  XXXXXXX,        XXXXXXX,  RM_TOGG,  _______,  _______,  _______,  XXXXXXX,  XXXXXXX,
@@ -1058,6 +1058,7 @@ static void sync_local_state_if_needed(void) {
     }
 }
 
+#define HOST_SETUP_HOLD_MS       1500U
 #define HOST_SETUP_PRE_DELAY_MS  250U
 #define HOST_SETUP_WIN_WAIT_MS   650U
 #define HOST_SETUP_LIN_WAIT_MS   950U
@@ -1096,6 +1097,9 @@ static uint16_t           host_setup_idx          = 0;
 static uint32_t           host_setup_timer        = 0;
 static uint16_t           host_setup_delay_ms     = 0;
 static bool               host_setup_restore_caps = false;
+static bool               host_setup_hold_active  = false;
+static uint32_t           host_setup_hold_start   = 0;
+static host_setup_os_t    host_setup_pending_os   = HOST_SETUP_OS_WINDOWS;
 
 static host_setup_os_t resolve_host_setup_os(uint8_t mods) {
     if (mods & MOD_MASK_SHIFT) {
@@ -1128,6 +1132,7 @@ static void host_setup_start(host_setup_os_t target_os) {
 }
 
 static void host_setup_abort(void) {
+    host_setup_hold_active = false;
     if (host_setup_stage == HOST_SETUP_IDLE) {
         return;
     }
@@ -1164,6 +1169,15 @@ static void host_setup_launch_terminal(void) {
 }
 
 static void host_setup_task(void) {
+    if (host_setup_hold_active) {
+        if (host_setup_stage != HOST_SETUP_IDLE) {
+            host_setup_hold_active = false;
+        } else if (timer_elapsed32(host_setup_hold_start) >= HOST_SETUP_HOLD_MS) {
+            host_setup_hold_active = false;
+            host_setup_start(host_setup_pending_os);
+            return;
+        }
+    }
     switch (host_setup_stage) {
         case HOST_SETUP_IDLE:
             return;
@@ -1241,7 +1255,7 @@ static void host_setup_task(void) {
 }
 
 bool process_record_user(uint16_t keycode, keyrecord_t *record) {
-    if (host_setup_stage != HOST_SETUP_IDLE && keycode == KC_ESC && record->event.pressed) {
+    if ((host_setup_stage != HOST_SETUP_IDLE || host_setup_hold_active) && keycode == KC_ESC && record->event.pressed) {
         host_setup_abort();
         return false;
     }
@@ -1280,8 +1294,17 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
         return false;
     }
     if (keycode == HOST_SYNC_SETUP) {
-        if (record->event.pressed && is_keyboard_master() && host_setup_stage == HOST_SETUP_IDLE) {
-            host_setup_start(resolve_host_setup_os(get_mods() | get_oneshot_mods()));
+        if (!is_keyboard_master()) {
+            return false;
+        }
+        if (record->event.pressed) {
+            if (host_setup_stage == HOST_SETUP_IDLE && !host_setup_hold_active) {
+                host_setup_pending_os  = resolve_host_setup_os(get_mods() | get_oneshot_mods());
+                host_setup_hold_start  = timer_read32();
+                host_setup_hold_active = true;
+            }
+        } else {
+            host_setup_hold_active = false;
         }
         return false;
     }

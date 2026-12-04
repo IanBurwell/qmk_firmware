@@ -8,12 +8,12 @@ Lightweight host relay that synchronizes **`_LOWER` / `_RAISE` / `_ADJUST` layer
 
 ---
 
-## Quick Install & Update (`_ADJUST + 1`)
+## Quick Install & Update (`_RAISE + Top-Right`, hold 1.5s)
 
-Pressing `_ADJUST` Row 0 Col 1 (the **download icon** right next to the bootloader microchip on the Left half) uses QMK `OS_DETECTION_ENABLE` to detect your OS, opens a Run box or terminal, and downloads & runs the latest installer from the `ib-sofle-pico` branch on GitHub (`install.ps1` / `install.sh`):
+Holding `_RAISE` Row 0 Col 5 on the Right half (the **download icon** at the unused top-right corner, directly above `Bspc`) for **1.5 seconds** uses QMK `OS_DETECTION_ENABLE` to detect your OS, opens a Run box or terminal, and downloads & runs the latest installer from the `ib-sofle-pico` branch on GitHub (`install.ps1` / `install.sh`). Because it lives on the Right half's `_RAISE` layer (`TL_UPPR` + top-right) and requires a 1.5s hold, you can install the service on a fresh machine using just the Right half without accidental triggers:
 
-- **Modifier overrides**: Hold **`Shift`** while pressing the key to force Linux, or hold **`Ctrl`** to force Windows; tap **`Esc`** anytime while typing to cancel.
-- **Idempotent install & updates**: Both installers compare SHA-256 hashes, install or update only changed files, leave any existing `ha_config.json` / `audio_config.json` untouched, configure login auto-start (Windows Startup shortcut or Linux `udev` + `systemd --user`), and start/restart `sofle_sync.py`.
+- **Modifier overrides**: Hold **`Shift`** while pressing the key to force Linux, or hold **`Ctrl`** to force Windows; release early before 1.5s to cancel before launching, or tap **`Esc`** anytime while typing to abort.
+- **Idempotent install & updates**: Both installers compare SHA-256 hashes, install or update only changed files, leave any existing `ha_config.json` / `audio_config.json` untouched, configure auto-start with crash recovery (Windows Task Scheduler `SoflePicoSync` + rotating `%LOCALAPPDATA%\sofle-pico-sync\sofle_sync.log`, or Linux `udev` + `systemd --user`), and start/restart `sofle_sync.py`.
 
 Manual one-liners (useful before flashing or on another machine):
 

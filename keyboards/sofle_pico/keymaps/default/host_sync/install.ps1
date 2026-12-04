@@ -3,6 +3,8 @@
 param(
     [string]$InstallDir = "",
     [string]$BaseUrl = "",
+    [string]$SourceDir = "",
+    [switch]$Local,
     [switch]$NoPause
 )
 
@@ -18,7 +20,22 @@ if (-not $InstallDir) {
     }
 }
 
-if (-not $BaseUrl) {
+if (-not $SourceDir) {
+    if ($env:SOFLE_SYNC_SOURCE_DIR) {
+        $SourceDir = $env:SOFLE_SYNC_SOURCE_DIR
+    } elseif ($Local) {
+        if (-not $PSScriptRoot) {
+            throw "-Local requires running install.ps1 from a script file on disk; pass -SourceDir <path> when running via stdin/iex."
+        }
+        $SourceDir = $PSScriptRoot
+    }
+}
+
+if ($SourceDir) {
+    if (-not (Test-Path -LiteralPath $SourceDir -PathType Container)) {
+        throw "Local source directory not found: $SourceDir"
+    }
+} elseif (-not $BaseUrl) {
     if ($env:SOFLE_SYNC_BASE_URL) {
         $BaseUrl = $env:SOFLE_SYNC_BASE_URL
     } else {
@@ -107,6 +124,9 @@ try {
         throw "Python 3.9+ was not found on this PC. Install Python 3 from https://www.python.org/downloads/windows/ and re-run this key."
     }
     Write-Host "[sofle-sync] Using Python: $($pyInfo.Python)"
+    if ($SourceDir) {
+        Write-Host "[sofle-sync] Source: $SourceDir (local)"
+    }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
@@ -122,14 +142,22 @@ try {
 
     $anyChanged = $false
     foreach ($file in $files) {
-        $url = "{0}/{1}?cb={2}" -f $BaseUrl, $file, [DateTime]::UtcNow.Ticks
         $tmpFile = Join-Path $tmpDir $file
         $destFile = Join-Path $InstallDir $file
 
-        try {
-            Invoke-WebRequest -Uri $url -OutFile $tmpFile -UseBasicParsing -Headers @{ "Cache-Control" = "no-cache" }
-        } catch {
-            throw "Failed downloading '$file' from '$url': $($_.Exception.Message)"
+        if ($SourceDir) {
+            $srcFile = Join-Path $SourceDir $file
+            if (-not (Test-Path -LiteralPath $srcFile -PathType Leaf)) {
+                throw "Missing local file '$file' in '$SourceDir'"
+            }
+            Copy-Item -LiteralPath $srcFile -Destination $tmpFile -Force
+        } else {
+            $url = "{0}/{1}?cb={2}" -f $BaseUrl, $file, [DateTime]::UtcNow.Ticks
+            try {
+                Invoke-WebRequest -Uri $url -OutFile $tmpFile -UseBasicParsing -Headers @{ "Cache-Control" = "no-cache" }
+            } catch {
+                throw "Failed downloading '$file' from '$url': $($_.Exception.Message)"
+            }
         }
         $newHash = (Get-FileHash -Algorithm SHA256 -Path $tmpFile).Hash
 
@@ -152,26 +180,71 @@ try {
     }
 
     $scriptPath = Join-Path $InstallDir "sofle_sync.py"
+    $logPath = Join-Path $InstallDir "sofle_sync.log"
     $startupDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup"
-    New-Item -ItemType Directory -Force -Path $startupDir | Out-Null
     $shortcutPath = Join-Path $startupDir "Sofle Pico Sync.lnk"
     $desiredArgs = "`"$scriptPath`""
+    $taskName = "SoflePicoSync"
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 
-    $wshShell = New-Object -ComObject WScript.Shell
-    $shortcutExisted = Test-Path $shortcutPath
-    $shortcut = $wshShell.CreateShortcut($shortcutPath)
-    $shortcutChanged = $false
-    if (-not $shortcutExisted -or $shortcut.TargetPath -ne $pyInfo.PythonW -or $shortcut.Arguments -ne $desiredArgs -or $shortcut.WorkingDirectory -ne $InstallDir) {
-        $shortcut.TargetPath = $pyInfo.PythonW
-        $shortcut.Arguments = $desiredArgs
-        $shortcut.WorkingDirectory = $InstallDir
-        $shortcut.Description = "Sofle Pico Dual-USB Split Sync Service"
-        $shortcut.WindowStyle = 7
-        $shortcut.Save()
-        $shortcutChanged = $true
-        Write-Host "  [startup] Configured $shortcutPath" -ForegroundColor Green
-    } else {
-        Write-Host "  [startup] Shortcut up to date"
+    $useScheduledTask = $false
+    $startupChanged = $false
+    try {
+        $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        $taskCurrent = $false
+        if ($existingTask) {
+            $firstAction = $existingTask.Actions | Select-Object -First 1
+            $taskCurrent = (
+                $firstAction -and
+                $firstAction.Execute -eq $pyInfo.PythonW -and
+                $firstAction.Arguments -eq $desiredArgs -and
+                $firstAction.WorkingDirectory -eq $InstallDir -and
+                $existingTask.Settings.RestartCount -ge 10
+            )
+        }
+
+        if (-not $taskCurrent) {
+            $action = New-ScheduledTaskAction -Execute $pyInfo.PythonW -Argument $desiredArgs -WorkingDirectory $InstallDir
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+            $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+            $settings = New-ScheduledTaskSettingsSet `
+                -AllowStartIfOnBatteries `
+                -DontStopIfGoingOnBatteries `
+                -StartWhenAvailable `
+                -ExecutionTimeLimit ([TimeSpan]::Zero) `
+                -RestartCount 999 `
+                -RestartInterval (New-TimeSpan -Minutes 1) `
+                -MultipleInstances IgnoreNew
+            Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description "Sofle Pico Dual-USB Split Sync Service" -Force | Out-Null
+            $startupChanged = $true
+            Write-Host "  [startup] Configured Scheduled Task '$taskName' (auto-restart enabled)" -ForegroundColor Green
+        } else {
+            Write-Host "  [startup] Scheduled Task '$taskName' up to date"
+        }
+        $useScheduledTask = $true
+
+        if (Test-Path $shortcutPath) {
+            Remove-Item -Path $shortcutPath -Force -ErrorAction SilentlyContinue
+            Write-Host "  [startup] Removed legacy Startup shortcut" -ForegroundColor DarkGray
+        }
+    } catch {
+        Write-Warning "Scheduled Task setup failed ($($_.Exception.Message)); falling back to Startup shortcut."
+        New-Item -ItemType Directory -Force -Path $startupDir | Out-Null
+        $wshShell = New-Object -ComObject WScript.Shell
+        $shortcutExisted = Test-Path $shortcutPath
+        $shortcut = $wshShell.CreateShortcut($shortcutPath)
+        if (-not $shortcutExisted -or $shortcut.TargetPath -ne $pyInfo.PythonW -or $shortcut.Arguments -ne $desiredArgs -or $shortcut.WorkingDirectory -ne $InstallDir) {
+            $shortcut.TargetPath = $pyInfo.PythonW
+            $shortcut.Arguments = $desiredArgs
+            $shortcut.WorkingDirectory = $InstallDir
+            $shortcut.Description = "Sofle Pico Dual-USB Split Sync Service"
+            $shortcut.WindowStyle = 7
+            $shortcut.Save()
+            $startupChanged = $true
+            Write-Host "  [startup] Configured fallback $shortcutPath" -ForegroundColor Green
+        } else {
+            Write-Host "  [startup] Fallback shortcut up to date"
+        }
     }
 
     $running = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue | Where-Object {
@@ -181,7 +254,7 @@ try {
     $escapedScript = [Regex]::Escape($scriptPath)
     $alreadyCurrentProc = ($running.Count -eq 1) -and ($running[0].CommandLine -match $escapedScript)
 
-    if (-not $anyChanged -and -not $shortcutChanged -and $alreadyCurrentProc) {
+    if (-not $anyChanged -and -not $startupChanged -and $alreadyCurrentProc) {
         Write-Host "[sofle-sync] Already up to date and running (PID $($running[0].ProcessId))." -ForegroundColor Cyan
     } else {
         foreach ($proc in $running) {
@@ -191,15 +264,27 @@ try {
             Start-Sleep -Milliseconds 300
         }
 
-        $launched = Start-Process -FilePath $pyInfo.PythonW -ArgumentList $desiredArgs -WorkingDirectory $InstallDir -PassThru
-        Start-Sleep -Seconds 1
-        $alive = Get-Process -Id $launched.Id -ErrorAction SilentlyContinue
-        if ($alive) {
-            Write-Host "[sofle-sync] Running in background (PID $($launched.Id))." -ForegroundColor Green
+        if ($useScheduledTask) {
+            try {
+                Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
+            } catch {
+                Start-Process -FilePath $pyInfo.PythonW -ArgumentList $desiredArgs -WorkingDirectory $InstallDir | Out-Null
+            }
         } else {
-            Write-Host "[sofle-sync] Launched service (PID $($launched.Id)); verify with: & `"$($pyInfo.Python)`" `"$scriptPath`" --verbose" -ForegroundColor Yellow
+            Start-Process -FilePath $pyInfo.PythonW -ArgumentList $desiredArgs -WorkingDirectory $InstallDir | Out-Null
+        }
+
+        Start-Sleep -Seconds 1
+        $afterStart = @(Get-CimInstance Win32_Process -Filter "Name='python.exe' OR Name='pythonw.exe'" -ErrorAction SilentlyContinue | Where-Object {
+            $_.CommandLine -and ($_.CommandLine -like "*sofle_sync.py*")
+        })
+        if ($afterStart.Count -gt 0) {
+            Write-Host "[sofle-sync] Running in background (PID $($afterStart[0].ProcessId))." -ForegroundColor Green
+        } else {
+            Write-Host "[sofle-sync] Launch triggered; verify logs at $logPath or run: & `"$($pyInfo.Python)`" `"$scriptPath`" --verbose" -ForegroundColor Yellow
         }
     }
+    Write-Host "[sofle-sync] Log file: $logPath" -ForegroundColor DarkGray
 
     if (-not $NoPause) {
         Start-Sleep -Seconds 4
