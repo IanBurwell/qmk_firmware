@@ -1,0 +1,6 @@
+out/
+verify_keymap_e2e
+*.bin
+*.png
+__pycache__/
+*.pyc
