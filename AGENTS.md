@@ -17,7 +17,7 @@ This repository is a personal fork of QMK (`ib-sofle-pico` branch). **Only Sofle
 | Path | Role |
 | :--- | :--- |
 | `keyboards/sofle_pico/keyboard.json` | Hardware definition: RP2040, USB VID `0x4A54` / PID `0x5350`, `max_brightness: 180`, 128×64 OLED, encoders (`GP14`/`GP15`), WS2812 (`GP0`), `split_count: [29, 29]`, Right top-right matrix `[5, 0]`. |
-| `keyboards/sofle_pico/config.h` | Split serial (`GP16`/`GP17` full-duplex), `EE_HANDS`, `I2CD1` (`GP6`/`GP7`), `USR_BTN_SYNC`, `RPC_M2S_BUFFER_SIZE 72`, `VIA_EEPROM_CUSTOM_CONFIG_SIZE 4`, `EECONFIG_USER_DATA_SIZE 136`, `SPLIT_WATCHDOG_ENABLE`. |
+| `keyboards/sofle_pico/config.h` | Split serial (`GP16`/`GP17` full-duplex), `EE_HANDS`, `I2CD1` (`GP6`/`GP7`), `USR_BTN_SYNC` + `SETTINGS_SYNC`, `RPC_M2S_BUFFER_SIZE 72`, `VIA_EEPROM_CUSTOM_CONFIG_SIZE 4`, `EECONFIG_USER_DATA_SIZE 144`, `SPLIT_USB_TIMEOUT 4000`, `SPLIT_WATCHDOG_ENABLE` (`8000`). |
 | `keyboards/sofle_pico/keymaps/default/rules.mk` | Enables `TRI_LAYER_ENABLE`, `VIA_ENABLE`, `ENCODER_MAP_ENABLE`, `OS_DETECTION_ENABLE`. |
 | `keyboards/sofle_pico/keymaps/default/keymap.c` | Custom firmware logic (see Architecture below). |
 | `keyboards/sofle_pico/keymaps/default/host_sync/` | Pure-stdlib host relay daemon (`sofle_sync.py`), dual-half UF2 updater (`sofle_flash.py`), installers (`install.ps1`, `install.sh`), Windows/Linux service manifests, and `README.md`. |
@@ -35,9 +35,9 @@ This repository is a personal fork of QMK (`ib-sofle-pico` branch). **Only Sofle
   - `WIN_AUD_SWP` (`_ADJUST` Left `D`): swaps Windows default playback output between configured headset/speakers; OLED icon dynamically reflects active output (`MSG_HOST_STATUS`).
   - `HOST_SYNC_SETUP` (`_RAISE` Right `[5][0]` top-right corner, held **1.5s** per `HOST_SETUP_HOLD_MS = 1500U`): detects OS (`OS_DETECTION_ENABLE`, or hold `Shift` for Linux / `Ctrl` for Windows), opens a terminal/Run box, and launches the GitHub installer (`Esc` cancels at any time; release before 1.5s cancels before launch).
 - **OLEDs & Indicators**:
-  - 64×128 rotated dynamic keymap + encoder OLED UI, plus an `OLED_APP_RGB_INFO` screen synced between halves.
+  - 64×128 rotated dynamic keymap + encoder OLED UI, `OLED_APP_RGB_INFO` (2/3), and `OLED_APP_SETTINGS` (3/3: TRRS boot detect toggle defaulting OFF, OLED/RGB idle timeouts, OLED brightness, synced reboot) synced across both halves.
   - Both blue user LEDs (`GP25` via `USR_LED_PIN`) indicate **Caps Lock** across TRRS and Dual-USB modes.
-  - RP2040 USB suspend/wake recovery & watchdog helpers (`SOFLE_USB_RECOVERY_ENABLED`).
+  - RP2040 USB suspend/wake recovery, full-chip `watchdog_reboot()` `mcu_reset()` override, default-master `is_keyboard_master_impl()` override (when TRRS is OFF), orphaned-slave `GP24` reboot escape hatch, and watchdog helpers (`SOFLE_USB_RECOVERY_ENABLED`).
   - Flash-hash check resets stale VIA dynamic keymaps cleanly on firmware layout changes.
   - Check `_Static_assert(sizeof(slave_sync_packet_t) <= RPC_M2S_BUFFER_SIZE)`: any change to `slave_sync_packet_t` must still fit within **72 bytes**.
 

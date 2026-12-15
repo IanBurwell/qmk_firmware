@@ -41,6 +41,7 @@
 #include "quantum/os_detection.h"
 
 #define SOFLE_USB_RECOVERY_TEST 1
+#define SPLIT_USB_DETECT 1
 
 #define ENCODER_CCW_CW(ccw, cw) { (cw), (ccw) }
 
@@ -90,7 +91,7 @@ enum {
 };
 
 typedef void (*slave_callback_t)(uint8_t in_buflen, const void *in_data, uint8_t out_buflen, void *out_data);
-enum { USR_BTN_SYNC = 1 };
+enum { USR_BTN_SYNC = 1, SETTINGS_SYNC = 2 };
 
 // Simulated QMK state
 static layer_state_t layer_state = 0;
@@ -104,9 +105,12 @@ static uint32_t sim_timer = 100;
 static uint32_t sim_last_input_time = 0;
 static uint32_t sim_activity_triggers = 0;
 static bool sim_oled_is_on = true;
+static uint8_t sim_oled_brightness = 255;
+static uint32_t sim_oled_brightness_calls = 0;
 static bool sim_rgb_suspended = false;
 static uint8_t sim_oled_hw_fb[OLED_MATRIX_SIZE];
 static slave_callback_t registered_rpc_cb = NULL;
+static slave_callback_t registered_settings_rpc_cb = NULL;
 static uint8_t sim_matrix[MATRIX_ROWS] = {0};
 
 static rgb_config_t rgb_matrix_config = {1, 1, {32, 20, 255}, 128, 255};
@@ -114,6 +118,11 @@ static uint32_t g_rgb_timer = 12345;
 static uint8_t last_raw_hid_tx[RAW_EPSIZE];
 static uint32_t raw_hid_tx_count = 0;
 static uint32_t sim_reset_keyboard_calls = 0;
+static uint32_t sim_mcu_reset_calls = 0;
+static bool sim_eeconfig_enabled = true;
+static uint32_t sim_usb_disconnect_calls = 0;
+static uint32_t sim_wait_ms_calls = 0;
+static int sim_usb_connect_on_poll = -1; // >=0 means usb_connected_state() turns true after N polls
 static bool sim_master_btn_pressed = false;
 static bool sim_slave_btn_pressed = false;
 static bool sim_usb_suspended = false;
@@ -176,6 +185,36 @@ static void sofle_usb_rearm_raw_out(void) {
 
 static void reset_keyboard(void) {
     sim_reset_keyboard_calls++;
+}
+
+static void mcu_reset(void) {
+    sim_mcu_reset_calls++;
+}
+
+static bool eeconfig_is_enabled(void) {
+    return sim_eeconfig_enabled;
+}
+
+static bool usb_connected_state(void) {
+    if (sim_usb_connect_on_poll > 0) {
+        sim_usb_connect_on_poll--;
+        return false;
+    }
+    if (sim_usb_connect_on_poll == 0) {
+        sim_usb_active = true;
+        sim_usb_connect_on_poll = -1;
+    }
+    return sim_usb_active;
+}
+
+static void usb_disconnect(void) {
+    sim_usb_disconnect_calls++;
+    sim_usb_active = false;
+}
+
+static void wait_ms(uint16_t ms) {
+    sim_timer += ms;
+    sim_wait_ms_calls++;
 }
 
 static uint8_t matrix_get_row(uint8_t row) {
@@ -356,6 +395,11 @@ static void raw_hid_send(uint8_t *data, uint8_t length) {
 static void oled_on(void) { sim_oled_is_on = true; }
 static void oled_off(void) { sim_oled_is_on = false; }
 static bool is_oled_on(void) { return sim_oled_is_on; }
+static uint8_t oled_set_brightness(uint8_t level) {
+    sim_oled_brightness = level;
+    sim_oled_brightness_calls++;
+    return sim_oled_brightness;
+}
 static void oled_set_cursor(uint8_t c, uint8_t l) { (void)c; (void)l; }
 static void oled_write_raw(const char *data, uint16_t size) {
     assert(size == OLED_MATRIX_SIZE);
@@ -363,19 +407,35 @@ static void oled_write_raw(const char *data, uint16_t size) {
 }
 
 static void transaction_register_rpc(int id, slave_callback_t cb) {
-    assert(id == USR_BTN_SYNC);
-    registered_rpc_cb = cb;
+    if (id == USR_BTN_SYNC) {
+        registered_rpc_cb = cb;
+    } else if (id == SETTINGS_SYNC) {
+        registered_settings_rpc_cb = cb;
+    } else {
+        assert(0);
+    }
 }
 
 static bool transaction_rpc_exec(int id, uint8_t in_len, const void *in_data, uint8_t out_len, void *out_data) {
-    assert(id == USR_BTN_SYNC);
     assert(in_len <= RPC_M2S_BUFFER_SIZE);
-    if (registered_rpc_cb) {
-        sim_in_slave_rpc = true;
-        registered_rpc_cb(in_len, in_data, out_len, out_data);
-        sim_in_slave_rpc = false;
+    if (id == USR_BTN_SYNC) {
+        if (registered_rpc_cb) {
+            sim_in_slave_rpc = true;
+            registered_rpc_cb(in_len, in_data, out_len, out_data);
+            sim_in_slave_rpc = false;
+        }
+        return true;
     }
-    return true;
+    if (id == SETTINGS_SYNC) {
+        if (registered_settings_rpc_cb) {
+            sim_in_slave_rpc = true;
+            registered_settings_rpc_cb(in_len, in_data, out_len, out_data);
+            sim_in_slave_rpc = false;
+        }
+        return true;
+    }
+    assert(0);
+    return false;
 }
 
 static void via_read_custom_config(void *buf, uint8_t offset, uint8_t len) {
@@ -639,6 +699,7 @@ int main(int argc, char **argv) {
     sim_is_left = true;
     sim_transport_connected = false;
     sim_timer = 0x12345678UL;
+    sim_last_input_time = sim_timer;
     uint8_t id_req[32] = {RAW_SYNC_CMD_ID, 'S', 'P', RAW_MSG_IDENTIFY, 0xAB, 0xCD};
     tx_before = raw_hid_tx_count;
     assert(via_command_kb(id_req, 32));
@@ -874,8 +935,18 @@ int main(int argc, char **argv) {
     sim_timer += 25;
     housekeeping_task_user();
 
-    // Right GP24 second press cycles back OLED_APP_RGB_INFO -> OLED_APP_KEYMAP and clears _ADJUST cleanly!
+    // Right GP24 second press cycles OLED_APP_RGB_INFO -> OLED_APP_SETTINGS and clears _ADJUST cleanly!
     sim_is_left = false;
+    sim_master_btn_pressed = true;
+    sim_timer += 25;
+    housekeeping_task_user();
+    assert(current_oled_app == OLED_APP_SETTINGS);
+    assert(!layer_state_is(_ADJUST));
+    sim_master_btn_pressed = false;
+    sim_timer += 25;
+    housekeeping_task_user();
+
+    // Right GP24 third press wraps OLED_APP_SETTINGS -> OLED_APP_KEYMAP!
     sim_master_btn_pressed = true;
     sim_timer += 25;
     housekeeping_task_user();
@@ -938,7 +1009,15 @@ int main(int argc, char **argv) {
     assert(memcmp(sim_oled_hw_fb, dual_usb_rgb_right_fb, OLED_MATRIX_SIZE) == 0);
     sim_is_master = true;
     sim_is_left = true;
-    // Cycling back to OLED_APP_KEYMAP clears _ADJUST in TRRS mode too
+    // Cycling from OLED_APP_RGB_INFO -> OLED_APP_SETTINGS -> OLED_APP_KEYMAP clears _ADJUST in TRRS mode too
+    sim_slave_btn_pressed = true;
+    sim_timer += 25;
+    housekeeping_task_user();
+    assert(current_oled_app == OLED_APP_SETTINGS);
+    assert(!layer_state_is(_ADJUST));
+    sim_slave_btn_pressed = false;
+    sim_timer += 25;
+    housekeeping_task_user();
     sim_slave_btn_pressed = true;
     sim_timer += 25;
     housekeeping_task_user();
@@ -989,8 +1068,8 @@ int main(int argc, char **argv) {
     host_service_last_rx = sim_timer;
     keyboard_post_init_user();
 
-    // Verify smart per-mode defaults seeded on cold boot
-    assert(sim_user_ee_writes == 1);
+    // Verify smart per-mode defaults seeded on cold boot (1 write for sofle_settings + 1 write for rgb_presets)
+    assert(sim_user_ee_writes == 2);
     assert(rgb_presets_get(RGB_MATRIX_SOLID_COLOR).h == 32 && rgb_presets_get(RGB_MATRIX_SOLID_COLOR).s == 20 &&
            rgb_presets_get(RGB_MATRIX_SOLID_COLOR).v == RGB_MATRIX_MAXIMUM_BRIGHTNESS && rgb_presets_get(RGB_MATRIX_SOLID_COLOR).speed == 128);
     assert(rgb_presets_get(RGB_MATRIX_GRADIENT_UP_DOWN).h == 148 && rgb_presets_get(RGB_MATRIX_GRADIENT_UP_DOWN).s == 255);
@@ -1908,6 +1987,313 @@ int main(int argc, char **argv) {
         sim_is_left = true;
         sim_transport_connected = false;
         sim_caps = false;
+    }
+
+    // 5b3. Settings Screen, Default-OFF TRRS Boot Detect, Sync, Runtime Timeouts, Brightness, & Orphaned Slave Recovery
+    {
+        printf("Testing Settings app, TRRS boot detect, sync, runtime timeouts, brightness, and orphaned slave recovery...\n");
+        keyrecord_t k_dn = {{true}};
+        keyrecord_t k_up = {{false}};
+
+        // Cold EEPROM boot -> defaults: trrs=0, oled_to=2 (30S), rgb_to=0 (OFF), oled_bri=3 (100%)
+        sim_user_ee_valid = false;
+        sim_user_ee_writes = 0;
+        memset(sim_user_ee, 0, sizeof(sim_user_ee));
+        sofle_settings_loaded = false;
+        sofle_settings_dirty = false;
+        rgb_presets_loaded = false;
+        rgb_presets_dirty = false;
+        sim_oled_brightness = 0;
+        sim_oled_brightness_calls = 0;
+        sim_is_master = true;
+        sim_is_left = true;
+        sim_transport_connected = false;
+        lights_disabled = false;
+        rgb_idle_timed_out = false;
+        sim_rgb_suspended = false;
+        sim_oled_is_on = true;
+        sim_last_input_time = sim_timer;
+        keyboard_post_init_user();
+        assert(sofle_settings.trrs_enabled == 0U);
+        assert(sofle_settings.oled_timeout_idx == 2U);
+        assert(sofle_settings.rgb_timeout_idx == 0U);
+        assert(sofle_settings.oled_brightness_idx == 3U);
+        assert(sim_oled_brightness == 255U);
+
+        // Default-OFF TRRS: sofle_detect_master_from_settings() returns true immediately even with USB disconnected!
+        sim_eeconfig_enabled = true;
+        sim_usb_active = false;
+        sim_usb_connect_on_poll = -1;
+        uint32_t disc_before = sim_usb_disconnect_calls;
+        uint32_t wait_before = sim_wait_ms_calls;
+        assert(sofle_detect_master_from_settings() == true);
+        assert(boot_trrs_enabled == false);
+        assert(sim_usb_disconnect_calls == disc_before);
+        assert(sim_wait_ms_calls == wait_before);
+
+        // Enable TRRS in EEPROM -> sofle_detect_master_from_settings() polls USB_ACTIVE and disconnects if host absent
+        sofle_settings.trrs_enabled = 1U;
+        eeconfig_update_user_datablock(&sofle_settings, SOFLE_SETTINGS_EE_OFFSET, sizeof(sofle_settings));
+        sim_usb_active = false;
+        assert(sofle_detect_master_from_settings() == false);
+        assert(boot_trrs_enabled == true);
+        assert(sim_usb_disconnect_calls == disc_before + 1);
+        assert(sim_wait_ms_calls == wait_before + (SPLIT_USB_TIMEOUT / 10));
+
+        // TRRS enabled with host enumerating after 3 polls -> returns true without usb_disconnect()
+        sim_usb_active = false;
+        sim_usb_connect_on_poll = 3;
+        assert(sofle_detect_master_from_settings() == true);
+        assert(sim_usb_disconnect_calls == disc_before + 1);
+
+        // Restore defaults (TRRS=0, boot_trrs=0) and enter OLED_APP_SETTINGS via Right GP24 cycling
+        sofle_settings_set_defaults(&sofle_settings);
+        eeconfig_update_user_datablock(&sofle_settings, SOFLE_SETTINGS_EE_OFFSET, sizeof(sofle_settings));
+        boot_trrs_enabled = false;
+        sim_usb_active = true;
+        sim_usb_suspended = false;
+        sim_is_master = true;
+        sim_is_left = false;
+        sim_transport_connected = false;
+        host_service_connected = true;
+        host_peer_connected = true;
+        host_service_last_rx = sim_timer;
+        last_rx_settings_seq_valid = false;
+        set_oled_app(OLED_APP_KEYMAP);
+        settings_cursor = SETTING_ITEM_TRRS;
+
+        // Release edge sync then 2 Right GP24 presses -> RGB_INFO -> SETTINGS
+        sim_master_btn_pressed = false;
+        sim_timer += 25;
+        housekeeping_task_user();
+        sim_master_btn_pressed = true;
+        sim_timer += 25;
+        housekeeping_task_user();
+        assert(current_oled_app == OLED_APP_RGB_INFO);
+        sim_master_btn_pressed = false;
+        sim_timer += 25;
+        housekeeping_task_user();
+        sim_master_btn_pressed = true;
+        sim_timer += 25;
+        housekeeping_task_user();
+        assert(current_oled_app == OLED_APP_SETTINGS);
+        assert(!layer_state_is(_ADJUST));
+        sim_master_btn_pressed = false;
+        sim_timer += 25;
+        housekeeping_task_user();
+
+        // Render & dump default Settings panels (Left & Right)
+        sim_is_left = true;
+        oled_task_user();
+        dump_fb_in(out_dir, "fb_settings_app_left.bin", sim_oled_hw_fb);
+        sim_is_left = false;
+        oled_task_user();
+        dump_fb_in(out_dir, "fb_settings_app_right.bin", sim_oled_hw_fb);
+
+        // Toggle TRRS ON via KC_ENT -> intercepted (returns false), marks dirty, sends Dual-USB settings packet
+        tx_before = raw_hid_tx_count;
+        assert(!process_record_user(KC_ENT, &k_dn));
+        assert(!process_record_user(KC_ENT, &k_up));
+        assert(sofle_settings.trrs_enabled == 1U);
+        assert(sofle_settings_dirty == true);
+        assert(raw_hid_tx_count == tx_before + 1);
+        assert((last_raw_hid_tx[16] & (SETTINGS_SYNC_FLAG_VALID | SETTINGS_SYNC_FLAG_TRRS)) == (SETTINGS_SYNC_FLAG_VALID | SETTINGS_SYNC_FLAG_TRRS));
+        assert((last_raw_hid_tx[16] & SETTINGS_SYNC_FLAG_REBOOT) == 0);
+        uint8_t dual_usb_settings_pkt[RAW_EPSIZE];
+        memcpy(dual_usb_settings_pkt, last_raw_hid_tx, sizeof(dual_usb_settings_pkt));
+
+        // Render & dump pending-reboot Settings panels (shows RST badge & REBOOT TO SET banner)
+        sim_is_left = true;
+        oled_task_user();
+        dump_fb_in(out_dir, "fb_settings_app_reboot_left.bin", sim_oled_hw_fb);
+        sim_is_left = false;
+        oled_task_user();
+        dump_fb_in(out_dir, "fb_settings_app_reboot_right.bin", sim_oled_hw_fb);
+
+        // Navigate down/up across all items with W/S/I/K/MS_WHLU/MS_WHLD, edit with A/D/J/L/KC_VOLD/KC_VOLU
+        assert(settings_cursor == SETTING_ITEM_TRRS);
+        assert(!process_record_user(KC_S, &k_dn));
+        assert(!process_record_user(KC_S, &k_up));
+        assert(settings_cursor == SETTING_ITEM_OLED_TIMEOUT);
+        assert(!process_record_user(KC_D, &k_dn)); // 30S (2) -> 1M (3)
+        assert(!process_record_user(KC_D, &k_up));
+        assert(sofle_settings.oled_timeout_idx == 3U);
+        assert(!process_record_user(KC_A, &k_dn)); // 1M (3) -> 30S (2)
+        assert(!process_record_user(KC_A, &k_up));
+        assert(sofle_settings.oled_timeout_idx == 2U);
+        assert(!process_record_user(KC_A, &k_dn)); // 30S (2) -> 15S (1)
+        assert(!process_record_user(KC_A, &k_up));
+        assert(sofle_settings.oled_timeout_idx == 1U);
+
+        assert(!process_record_user(KC_K, &k_dn));
+        assert(!process_record_user(KC_K, &k_up));
+        assert(settings_cursor == SETTING_ITEM_RGB_TIMEOUT);
+        assert(!process_record_user(KC_VOLU, &k_dn)); // OFF (0) -> 30S (1)
+        assert(!process_record_user(KC_VOLU, &k_up));
+        assert(sofle_settings.rgb_timeout_idx == 1U);
+
+        assert(!process_record_user(MS_WHLD, &k_dn));
+        assert(!process_record_user(MS_WHLD, &k_up));
+        assert(settings_cursor == SETTING_ITEM_OLED_BRIGHTNESS);
+        assert(!process_record_user(KC_J, &k_dn)); // 100% (3) -> 75% (2)
+        assert(!process_record_user(KC_J, &k_up));
+        assert(sofle_settings.oled_brightness_idx == 2U);
+        assert(sim_oled_brightness == 192U);
+
+        // Moving to REBOOT and pressing KC_D / KC_VOLU does NOT trigger reboot!
+        assert(!process_record_user(KC_DOWN, &k_dn));
+        assert(!process_record_user(KC_DOWN, &k_up));
+        assert(settings_cursor == SETTING_ITEM_REBOOT);
+        uint32_t mcu_rst_before = sim_mcu_reset_calls;
+        assert(!process_record_user(KC_D, &k_dn));
+        assert(!process_record_user(KC_D, &k_up));
+        assert(!process_record_user(KC_VOLU, &k_dn));
+        assert(!process_record_user(KC_VOLU, &k_up));
+        assert(reboot_pending == false);
+        assert(sim_mcu_reset_calls == mcu_rst_before);
+
+        // Unmapped key (e.g. KC_Q) passes through normally (returns true)
+        assert(process_record_user(KC_Q, &k_dn) == true);
+        assert(process_record_user(KC_Q, &k_up) == true);
+
+        // Pressing KC_ENT on REBOOT flushes EEPROM, broadcasts REBOOT flag, and calls mcu_reset() after RAW_BOOTLOADER_DELAY_MS
+        sofle_settings_dirty = true;
+        uint32_t ee_w_before = sim_user_ee_writes;
+        tx_before = raw_hid_tx_count;
+        assert(!process_record_user(KC_ENT, &k_dn));
+        assert(!process_record_user(KC_ENT, &k_up));
+        assert(sofle_settings_dirty == false);
+        assert(sim_user_ee_writes == ee_w_before + 1);
+        assert(reboot_pending == true);
+        assert(raw_hid_tx_count == tx_before + 1);
+        assert((last_raw_hid_tx[16] & SETTINGS_SYNC_FLAG_REBOOT) != 0);
+        uint8_t dual_usb_reboot_pkt[RAW_EPSIZE];
+        memcpy(dual_usb_reboot_pkt, last_raw_hid_tx, sizeof(dual_usb_reboot_pkt));
+
+        sim_timer += RAW_BOOTLOADER_DELAY_MS;
+        housekeeping_task_user();
+        assert(reboot_pending == false);
+        assert(sim_mcu_reset_calls == mcu_rst_before + 1);
+
+        // ESC exits OLED_APP_SETTINGS -> OLED_APP_KEYMAP and absorbs both press & release
+        assert(!process_record_user(KC_ESC, &k_dn));
+        assert(current_oled_app == OLED_APP_KEYMAP);
+        assert(!process_record_user(KC_ESC, &k_up));
+
+        // Dual-USB peer receives settings packet (bytes 16..21) and reboot packet -> applies, saves, and reboots
+        sofle_settings_set_defaults(&sofle_settings);
+        sofle_settings_dirty = false;
+        last_rx_settings_seq_valid = false;
+        sim_is_left = true; // peer is Left while dual_usb_settings_pkt came from Right (byte 4 == 0)
+        assert(via_command_kb(dual_usb_settings_pkt, RAW_EPSIZE));
+        assert(sofle_settings.trrs_enabled == 1U);
+        assert(sofle_settings_dirty == true);
+        assert(via_command_kb(dual_usb_reboot_pkt, RAW_EPSIZE));
+        assert(sofle_settings.oled_timeout_idx == 1U);
+        assert(sofle_settings.rgb_timeout_idx == 1U);
+        assert(sofle_settings.oled_brightness_idx == 2U);
+        assert(sim_oled_brightness == 192U);
+        assert(sofle_settings_dirty == false);
+        assert(reboot_pending == true);
+        sim_timer += RAW_BOOTLOADER_DELAY_MS;
+        housekeeping_task_user();
+        assert(sim_mcu_reset_calls == mcu_rst_before + 2);
+
+        // TRRS Settings RPC sync (SETTINGS_SYNC) updates slave settings, brightness, and synced reboot
+        sim_transport_connected = true;
+        sim_is_master = true;
+        sim_is_left = true;
+        sofle_settings_set_defaults(&sofle_settings);
+        sofle_settings.oled_brightness_idx = 0U; // 25% -> 64
+        sofle_settings.oled_timeout_idx = 1U;    // 15S
+        sofle_settings.rgb_timeout_idx = 2U;     // 1M
+        local_settings_seq++;
+        settings_trrs_dirty = true;
+        last_rx_settings_seq_valid = false;
+        sim_timer += 25;
+        housekeeping_task_user();
+        assert(settings_trrs_dirty == false);
+        assert(sim_oled_brightness == 64U);
+        request_synced_reboot();
+        assert(reboot_pending == true);
+        sim_timer += RAW_BOOTLOADER_DELAY_MS;
+        housekeeping_task_user();
+        assert(sim_mcu_reset_calls == mcu_rst_before + 3);
+
+        // Runtime OLED & RGB idle timeouts + active USB safety net respect rgb_idle_timed_out
+        sim_transport_connected = false;
+        sim_is_master = true;
+        sim_is_left = true;
+        sim_usb_active = true;
+        sim_usb_suspended = false;
+        lights_disabled = false;
+        sofle_settings.oled_timeout_idx = 1U; // 15S
+        sofle_settings.rgb_timeout_idx = 1U;  // 30S
+        rgb_idle_timed_out = false;
+        sim_rgb_suspended = false;
+        sim_oled_is_on = true;
+        sim_last_input_time = sim_timer;
+        housekeeping_task_user();
+        assert(sim_oled_is_on == true && sim_rgb_suspended == false);
+
+        sim_timer += 15000;
+        housekeeping_task_user();
+        assert(sim_oled_is_on == false && sim_rgb_suspended == false);
+
+        sim_timer += 15000; // total elapsed = 30000ms
+        housekeeping_task_user();
+        assert(sim_oled_is_on == false && rgb_idle_timed_out == true && sim_rgb_suspended == true);
+        // Next housekeeping tick while USB_STATE_IS_ACTIVE() must NOT falsely wake timed-out RGB!
+        sim_timer += 25;
+        housekeeping_task_user();
+        assert(rgb_idle_timed_out == true && sim_rgb_suspended == true);
+
+        // Activity wakes both OLED and RGB cleanly
+        sim_last_input_time = sim_timer;
+        housekeeping_task_user();
+        assert(sim_oled_is_on == true && rgb_idle_timed_out == false && sim_rgb_suspended == false);
+
+        // Orphaned slave (!is_keyboard_master() && !slave_has_hdr): OLED renders 0:SLV? (not 0:TRRS) and GP24 reboots
+        sim_is_master = false;
+        sim_is_left = true;
+        sim_transport_connected = false;
+        slave_has_hdr = false;
+        slave_has_keys = false;
+        layer_state = 0;
+        set_oled_app(OLED_APP_KEYMAP);
+        oled_task_user();
+        uint8_t slv_wait_fb[OLED_MATRIX_SIZE];
+        memcpy(slv_wait_fb, sim_oled_hw_fb, OLED_MATRIX_SIZE);
+        // Compare against expected 0:SLV? header vs 0:TRRS header (pixels in header x=0..30, y=0..8 must differ)
+        sim_transport_connected = true;
+        oled_task_user();
+        assert(memcmp(slv_wait_fb, sim_oled_hw_fb, OLED_MATRIX_SIZE) != 0);
+        sim_transport_connected = false;
+
+        sim_master_btn_pressed = false;
+        sim_timer += 25;
+        housekeeping_task_user();
+        sim_master_btn_pressed = true;
+        sim_timer += 25;
+        housekeeping_task_user();
+        assert(sim_mcu_reset_calls == mcu_rst_before + 4);
+        sim_master_btn_pressed = false;
+        sim_timer += 25;
+        housekeeping_task_user();
+
+        // Restore clean state
+        sim_is_master = true;
+        sim_is_left = true;
+        sim_transport_connected = false;
+        lights_disabled = false;
+        sofle_settings_set_defaults(&sofle_settings);
+        sofle_settings_dirty = false;
+        sofle_settings_apply_runtime();
+        boot_trrs_enabled = false;
+        rgb_idle_timed_out = false;
+        sim_rgb_suspended = false;
+        sim_oled_is_on = true;
+        sim_last_input_time = sim_timer;
     }
 
     // 5c. Exhaustive bounds & non-empty interior check across all 7x9 icons

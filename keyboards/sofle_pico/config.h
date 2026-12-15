@@ -22,23 +22,24 @@
 #define I2C1_SCL_PIN GP7
 
 #define OLED_DISPLAY_128X64
-#define OLED_TIMEOUT 30000
+#define OLED_TIMEOUT 0
 
 #define ENCODER_MAP_KEY_DELAY 10
 
 #define RGB_MATRIX_TYPING_HEATMAP_DECREASE_DELAY_MS 50
 
-/* Custom split transaction ID to sync GP24 user button and OLED/RGB toggle state */
-#define SPLIT_TRANSACTION_IDS_USER USR_BTN_SYNC
+/* Custom split transaction IDs to sync GP24 user button, OLED/RGB state, and settings */
+#define SPLIT_TRANSACTION_IDS_USER USR_BTN_SYNC, SETTINGS_SYNC
 #define SPLIT_CONNECTION_CHECK_TIMEOUT 3000
 #define RPC_M2S_BUFFER_SIZE 72
 #define VIA_EEPROM_CUSTOM_CONFIG_SIZE 4
 
-/* Per-mode RGB Matrix preset storage (4B magic + 4B valid mask + 32 x 4B HSV/speed slots) */
-#define EECONFIG_USER_DATA_SIZE 136
-#define EECONFIG_USER_DATA_VERSION 0x52503031UL
+/* User EEPROM datablock: 136B RGB presets + 8B firmware settings */
+#define EECONFIG_USER_DATA_SIZE 144
+#define EECONFIG_USER_DATA_VERSION 0x52503032UL
 
 /* Stabilize USB hub/host resume transitions and recover if a half boots during PC sleep */
 #define USB_SUSPEND_WAKEUP_DELAY 200
+#define SPLIT_USB_TIMEOUT 4000
 #define SPLIT_WATCHDOG_ENABLE
-#define SPLIT_WATCHDOG_TIMEOUT 3000
+#define SPLIT_WATCHDOG_TIMEOUT 8000

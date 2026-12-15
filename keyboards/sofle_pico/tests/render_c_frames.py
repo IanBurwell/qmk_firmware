@@ -59,6 +59,10 @@ single_usb = [
     load_fb(f"{base}/fb_rgb_app_right.bin"),
     load_fb(f"{base}/fb_rgb_app_adj_right.bin"),
     load_fb(f"{base}/fb_rgb_app_off_left.bin"),
+    load_fb(f"{base}/fb_settings_app_left.bin"),
+    load_fb(f"{base}/fb_settings_app_right.bin"),
+    load_fb(f"{base}/fb_settings_app_reboot_left.bin"),
+    load_fb(f"{base}/fb_settings_app_reboot_right.bin"),
 ]
 
 pad = 6
@@ -76,7 +80,7 @@ for i, (fb_l, fb_r) in enumerate(panels):
             canvas[oy + y][ox + x] = (210, 245, 255) if fb_get_px(fb_l, x, y) else (10, 14, 20)
             canvas[oy + y][ox + W + pad + x] = (210, 245, 255) if fb_get_px(fb_r, x, y) else (10, 14, 20)
 
-# Row 2: Left Dual-USB modes + RGB Info App pair (normal); Row 3: RGB Info Right (_ADJUST+press) & Left (OFF)
+# Row 2: Left Dual-USB modes + RGB Info App pair (normal); Row 3: RGB Info Right/Left + Settings App pairs
 for i in range(3):
     fb = single_usb[i]
     ox = i * (pair_w + pad * 2) + pad
@@ -88,6 +92,8 @@ for i in range(3):
 rgb_pairs = [
     (3 * (pair_w + pad * 2) + pad, H + pad * 3, single_usb[3], single_usb[4]),
     (pad, 2 * (H + pad * 2) + pad, single_usb[6], single_usb[5]),
+    (1 * (pair_w + pad * 2) + pad, 2 * (H + pad * 2) + pad, single_usb[7], single_usb[8]),
+    (2 * (pair_w + pad * 2) + pad, 2 * (H + pad * 2) + pad, single_usb[9], single_usb[10]),
 ]
 for ox, oy, fb_l, fb_r in rgb_pairs:
     for y in range(H):

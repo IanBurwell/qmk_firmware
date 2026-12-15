@@ -32,6 +32,7 @@
 
 #if defined(PROTOCOL_CHIBIOS) && defined(MCU_RP)
 #    include "usb_main.h"
+#    include "usb_util.h"
 
 extern usb_endpoint_out_t usb_endpoints_out[USB_ENDPOINT_OUT_COUNT];
 
@@ -42,6 +43,7 @@ extern usb_endpoint_out_t usb_endpoints_out[USB_ENDPOINT_OUT_COUNT];
 
 extern void watchdog_enable(uint32_t delay_ms, bool pause_on_debug);
 extern void watchdog_update(void);
+extern void watchdog_reboot(uint32_t pc, uint32_t sp, uint32_t delay_ms);
 
 #    define SOFLE_WDT_TIMEOUT_MS 4000U
 static bool sofle_wdt_enabled = false;
@@ -190,8 +192,9 @@ const uint16_t PROGMEM encoder_map[][NUM_ENCODERS][NUM_DIRECTIONS] = {
 #define SLAVE_HDR_AUDIO_MASK  0x18 // 2-bit host_audio_output_t (0=unknown, 1=headset, 2=speaker)
 
 typedef enum {
-    OLED_APP_KEYMAP = 0, // Default: dynamic keymap & encoder layout
-    OLED_APP_RGB_INFO,   // RGB Matrix settings (Left) & controls guide (Right)
+    OLED_APP_KEYMAP = 0, // 1/3: dynamic keymap & encoder layout
+    OLED_APP_RGB_INFO,   // 2/3: RGB Matrix settings (Left) & controls guide (Right)
+    OLED_APP_SETTINGS,   // 3/3: firmware settings (Left) & controls/status (Right)
     OLED_APP_COUNT,
 } oled_app_t;
 
@@ -316,14 +319,7 @@ static uint32_t compute_flash_keymap_hash(void) {
 }
 #endif
 
-static void wake_local_displays_and_rgb(void) {
-    set_activity_timestamps(sync_timer_read32(), last_encoder_activity_time(), last_pointing_device_activity_time());
-    oled_on();
-#ifdef RGB_MATRIX_ENABLE
-    rgb_matrix_set_suspend_state(false);
-#endif
-}
-
+static void wake_local_displays_and_rgb(void);
 static void set_oled_app(oled_app_t new_app);
 
 static void cycle_oled_app(void) {
@@ -379,6 +375,7 @@ typedef enum {
     OLED_CONN_SYNC,
     OLED_CONN_WAIT,
     OLED_CONN_DISC,
+    OLED_CONN_SLAVE_WAIT,
 } oled_conn_mode_t;
 
 typedef struct {
@@ -410,7 +407,8 @@ typedef struct {
     rgb_mode_preset_t slots[RGB_PRESET_SLOTS];
 } rgb_mode_presets_store_t;
 
-_Static_assert(sizeof(rgb_mode_presets_store_t) == EECONFIG_USER_DATA_SIZE, "rgb_mode_presets_store_t must match EECONFIG_USER_DATA_SIZE");
+#    define SOFLE_SETTINGS_EE_OFFSET 136U
+_Static_assert(sizeof(rgb_mode_presets_store_t) == SOFLE_SETTINGS_EE_OFFSET, "rgb_mode_presets_store_t must match SOFLE_SETTINGS_EE_OFFSET");
 
 static rgb_mode_presets_store_t rgb_presets                  = {0};
 static bool                     rgb_presets_loaded           = false;
@@ -603,6 +601,210 @@ static inline void rgb_presets_load_or_init(void) {}
 static inline void rgb_presets_track_and_apply_local(void) {}
 #endif
 
+#ifndef SOFLE_SETTINGS_EE_OFFSET
+#    define SOFLE_SETTINGS_EE_OFFSET 136U
+#endif
+#define SOFLE_SETTINGS_MAGIC         0x53463031UL // "SF01"
+#define SOFLE_SETTINGS_SAVE_DELAY_MS 1500U
+
+#define SETTINGS_SYNC_FLAG_VALID  0x01
+#define SETTINGS_SYNC_FLAG_TRRS   0x02
+#define SETTINGS_SYNC_FLAG_REBOOT 0x04
+
+typedef enum {
+    SETTING_ITEM_TRRS = 0,
+    SETTING_ITEM_OLED_TIMEOUT,
+    SETTING_ITEM_RGB_TIMEOUT,
+    SETTING_ITEM_OLED_BRIGHTNESS,
+    SETTING_ITEM_REBOOT,
+    SETTING_ITEM_COUNT,
+} sofle_setting_item_t;
+
+typedef struct {
+    uint32_t magic;
+    uint8_t  trrs_enabled;        // 0 = Dual-USB (always master, default), 1 = TRRS split detect
+    uint8_t  oled_timeout_idx;    // 0=OFF, 1=15S, 2=30S (default), 3=1M, 4=2M, 5=5M
+    uint8_t  rgb_timeout_idx;     // 0=OFF (default), 1=30S, 2=1M, 3=2M, 4=5M, 5=10M, 6=15M
+    uint8_t  oled_brightness_idx; // 0=25%, 1=50%, 2=75%, 3=100% (default)
+} sofle_settings_store_t;
+
+_Static_assert(SOFLE_SETTINGS_EE_OFFSET + sizeof(sofle_settings_store_t) == EECONFIG_USER_DATA_SIZE, "sofle_settings_store_t must fit EECONFIG_USER_DATA_SIZE");
+
+typedef struct {
+    uint8_t flags;
+    uint8_t oled_timeout_idx;
+    uint8_t rgb_timeout_idx;
+    uint8_t oled_brightness_idx;
+    uint8_t cursor;
+    uint8_t seq;
+    uint8_t boot_trrs;
+    uint8_t reserved;
+} sofle_settings_sync_pkt_t;
+
+_Static_assert(sizeof(sofle_settings_sync_pkt_t) <= RPC_M2S_BUFFER_SIZE, "sofle_settings_sync_pkt_t exceeds RPC_M2S_BUFFER_SIZE");
+
+#define OLED_TIMEOUT_PRESET_COUNT    6U
+#define RGB_TIMEOUT_PRESET_COUNT     7U
+#define OLED_BRIGHTNESS_PRESET_COUNT 4U
+
+static const uint32_t oled_timeout_ms_table[OLED_TIMEOUT_PRESET_COUNT]    = {0UL, 15000UL, 30000UL, 60000UL, 120000UL, 300000UL};
+static const uint32_t rgb_timeout_ms_table[RGB_TIMEOUT_PRESET_COUNT]      = {0UL, 30000UL, 60000UL, 120000UL, 300000UL, 600000UL, 900000UL};
+static const uint8_t  oled_brightness_table[OLED_BRIGHTNESS_PRESET_COUNT] = {64U, 128U, 192U, 255U};
+
+static sofle_settings_store_t sofle_settings             = {SOFLE_SETTINGS_MAGIC, 0U, 2U, 0U, 3U};
+static bool                   sofle_settings_loaded      = false;
+static bool                   sofle_settings_dirty       = false;
+static uint32_t               sofle_settings_dirty_since = 0;
+static bool                   boot_trrs_enabled          = false;
+static uint8_t                settings_cursor            = SETTING_ITEM_TRRS;
+static uint8_t                local_settings_seq         = 0;
+static bool                   last_rx_settings_seq_valid = false;
+static uint8_t                last_rx_settings_seq       = 0;
+static bool                   settings_trrs_dirty        = false;
+static bool                   reboot_pending             = false;
+static uint32_t               reboot_req_time            = 0;
+static bool                   rgb_idle_timed_out         = false;
+
+static void wake_local_displays_and_rgb(void) {
+    set_activity_timestamps(sync_timer_read32(), last_encoder_activity_time(), last_pointing_device_activity_time());
+    oled_on();
+    rgb_idle_timed_out = false;
+#ifdef RGB_MATRIX_ENABLE
+    rgb_matrix_set_suspend_state(false);
+#endif
+}
+
+static void sofle_settings_set_defaults(sofle_settings_store_t *s) {
+    s->magic               = SOFLE_SETTINGS_MAGIC;
+    s->trrs_enabled        = 0U;
+    s->oled_timeout_idx    = 2U; // 30S
+    s->rgb_timeout_idx     = 0U; // OFF
+    s->oled_brightness_idx = 3U; // 100%
+}
+
+static void sofle_settings_sanitize(sofle_settings_store_t *s) {
+    s->magic               = SOFLE_SETTINGS_MAGIC;
+    s->trrs_enabled        = (s->trrs_enabled != 0U) ? 1U : 0U;
+    if (s->oled_timeout_idx >= OLED_TIMEOUT_PRESET_COUNT) {
+        s->oled_timeout_idx = 2U;
+    }
+    if (s->rgb_timeout_idx >= RGB_TIMEOUT_PRESET_COUNT) {
+        s->rgb_timeout_idx = 0U;
+    }
+    if (s->oled_brightness_idx >= OLED_BRIGHTNESS_PRESET_COUNT) {
+        s->oled_brightness_idx = 3U;
+    }
+}
+
+static void sofle_settings_apply_runtime(void) {
+#ifdef OLED_ENABLE
+    oled_set_brightness(oled_brightness_table[sofle_settings.oled_brightness_idx]);
+#endif
+#ifdef RGB_MATRIX_ENABLE
+    if (rgb_timeout_ms_table[sofle_settings.rgb_timeout_idx] == 0UL && rgb_idle_timed_out) {
+        rgb_idle_timed_out = false;
+        if (!lights_disabled) {
+            rgb_matrix_set_suspend_state(false);
+        }
+    }
+#endif
+}
+
+static void sofle_settings_load_early(void) {
+    sofle_settings_set_defaults(&sofle_settings);
+    if (eeconfig_is_enabled() && eeconfig_is_user_datablock_valid()) {
+        sofle_settings_store_t loaded;
+        eeconfig_read_user_datablock(&loaded, SOFLE_SETTINGS_EE_OFFSET, sizeof(loaded));
+        if (loaded.magic == SOFLE_SETTINGS_MAGIC) {
+            sofle_settings = loaded;
+            sofle_settings_sanitize(&sofle_settings);
+        }
+    }
+    boot_trrs_enabled = (sofle_settings.trrs_enabled != 0U);
+}
+
+static void sofle_settings_load_or_init(void) {
+    bool valid = eeconfig_is_user_datablock_valid();
+    if (valid) {
+        sofle_settings_store_t loaded;
+        eeconfig_read_user_datablock(&loaded, SOFLE_SETTINGS_EE_OFFSET, sizeof(loaded));
+        if (loaded.magic == SOFLE_SETTINGS_MAGIC) {
+            sofle_settings = loaded;
+            sofle_settings_sanitize(&sofle_settings);
+        } else {
+            valid = false;
+        }
+    }
+    if (!valid) {
+        sofle_settings_set_defaults(&sofle_settings);
+        eeconfig_update_user_datablock(&sofle_settings, SOFLE_SETTINGS_EE_OFFSET, sizeof(sofle_settings));
+    }
+    sofle_settings_dirty  = false;
+    sofle_settings_loaded = true;
+    sofle_settings_apply_runtime();
+}
+
+static void sofle_settings_init_defaults(bool write_eeprom) {
+    sofle_settings_set_defaults(&sofle_settings);
+    if (write_eeprom) {
+        eeconfig_update_user_datablock(&sofle_settings, SOFLE_SETTINGS_EE_OFFSET, sizeof(sofle_settings));
+        sofle_settings_dirty = false;
+    }
+}
+
+static void sofle_settings_mark_dirty(void) {
+    sofle_settings_dirty       = true;
+    sofle_settings_dirty_since = timer_read32();
+}
+
+static void sofle_settings_flush_if_dirty(bool force) {
+    if (!sofle_settings_loaded) {
+        return;
+    }
+    if (sofle_settings_dirty && (force || timer_elapsed32(sofle_settings_dirty_since) >= SOFLE_SETTINGS_SAVE_DELAY_MS)) {
+        eeconfig_update_user_datablock(&sofle_settings, SOFLE_SETTINGS_EE_OFFSET, sizeof(sofle_settings));
+        sofle_settings_dirty = false;
+    }
+}
+
+#ifndef SPLIT_USB_TIMEOUT_POLL
+#    define SPLIT_USB_TIMEOUT_POLL 10
+#endif
+
+static bool sofle_detect_master_from_settings(void) {
+    sofle_settings_load_early();
+    if (!boot_trrs_enabled) {
+        return true;
+    }
+#if defined(SPLIT_USB_DETECT)
+    for (uint16_t i = 0; i < (SPLIT_USB_TIMEOUT / SPLIT_USB_TIMEOUT_POLL); i++) {
+        if (usb_connected_state()) {
+            return true;
+        }
+        wait_ms(SPLIT_USB_TIMEOUT_POLL);
+    }
+    usb_disconnect();
+    return false;
+#else
+    return true;
+#endif
+}
+
+#if defined(PROTOCOL_CHIBIOS) && defined(MCU_RP)
+void mcu_reset(void) {
+    sofle_wdt_disable();
+    rgb_presets_flush_if_dirty(true);
+    sofle_settings_flush_if_dirty(true);
+    watchdog_reboot(0, 0, 0);
+    for (;;) {
+    }
+}
+
+bool is_keyboard_master_impl(void) {
+    return sofle_detect_master_from_settings();
+}
+#endif
+
 #define RAW_SYNC_CMD_ID           0xF0
 #define RAW_SYNC_MAGIC_0          0x53 // 'S'
 #define RAW_SYNC_MAGIC_1          0x50 // 'P'
@@ -740,7 +942,7 @@ layer_state_t layer_state_set_user(layer_state_t state) {
     return state;
 }
 
-static void host_sync_send_state(bool rgb_changed, bool sync_rgb_timer, bool is_reply, bool activity_wake, bool app_changed) {
+static void host_sync_send_state_ex(bool rgb_changed, bool sync_rgb_timer, bool is_reply, bool activity_wake, bool app_changed, bool settings_changed, bool request_reboot) {
 #ifdef RAW_ENABLE
     if (!is_keyboard_master() || is_transport_connected() || !host_service_connected) {
         return;
@@ -792,6 +994,21 @@ static void host_sync_send_state(bool rgb_changed, bool sync_rgb_timer, bool is_
     pkt[13] = local_rgb_seq;
     pkt[14] = local_state_seq;
     pkt[15] = (uint8_t)current_oled_app;
+    if (settings_changed || request_reboot) {
+        uint8_t sflags = SETTINGS_SYNC_FLAG_VALID;
+        if (sofle_settings.trrs_enabled != 0U) {
+            sflags |= SETTINGS_SYNC_FLAG_TRRS;
+        }
+        if (request_reboot) {
+            sflags |= SETTINGS_SYNC_FLAG_REBOOT;
+        }
+        pkt[16] = sflags;
+        pkt[17] = sofle_settings.oled_timeout_idx;
+        pkt[18] = sofle_settings.rgb_timeout_idx;
+        pkt[19] = sofle_settings.oled_brightness_idx;
+        pkt[20] = settings_cursor;
+        pkt[21] = local_settings_seq;
+    }
 
     raw_hid_send(pkt, sizeof(pkt));
 #else
@@ -800,7 +1017,13 @@ static void host_sync_send_state(bool rgb_changed, bool sync_rgb_timer, bool is_
     (void)is_reply;
     (void)activity_wake;
     (void)app_changed;
+    (void)settings_changed;
+    (void)request_reboot;
 #endif
+}
+
+static void host_sync_send_state(bool rgb_changed, bool sync_rgb_timer, bool is_reply, bool activity_wake, bool app_changed) {
+    host_sync_send_state_ex(rgb_changed, sync_rgb_timer, is_reply, activity_wake, app_changed, false, false);
 }
 
 static void host_sync_send_action(uint8_t action_id) {
@@ -831,10 +1054,11 @@ static void clear_dual_usb_peer_state(void) {
     bool was_host_paired  = host_peer_connected;
     bool had_app_override = !is_transport_connected() && was_host_paired && is_keyboard_left() && (current_oled_app != OLED_APP_KEYMAP);
     bool had_remote       = host_service_connected || host_peer_connected || remote_lower_held || remote_upper_held || (remote_mods != 0) || had_app_override;
-    host_service_connected   = false;
-    host_peer_connected      = false;
-    last_activity_sync_valid = false;
-    remote_lower_held        = false;
+    host_service_connected     = false;
+    host_peer_connected        = false;
+    last_activity_sync_valid   = false;
+    last_rx_settings_seq_valid = false;
+    remote_lower_held          = false;
     remote_upper_held        = false;
     remote_mods              = 0;
     if (had_app_override) {
@@ -942,7 +1166,7 @@ bool via_command_kb(uint8_t *data, uint8_t length) {
             bool auth_rgb = (data[6] != 0);
             last_sent_mods = get_local_mods();
             snapshot_current_rgb(&last_rgb_snapshot);
-            host_sync_send_state(auth_rgb, auth_rgb, true, false, auth_rgb);
+            host_sync_send_state_ex(auth_rgb, auth_rgb, true, false, auth_rgb, auth_rgb, false);
         }
         return true;
     }
@@ -965,6 +1189,41 @@ bool via_command_kb(uint8_t *data, uint8_t length) {
 
         if ((flags & HALF_FLAG_APP_CHANGED) != 0 && length >= 16) {
             set_oled_app((data[15] < OLED_APP_COUNT) ? (oled_app_t)data[15] : OLED_APP_KEYMAP);
+        }
+
+        if (length >= 22 && (data[16] & SETTINGS_SYNC_FLAG_VALID) != 0) {
+            bool force_reboot = (data[16] & SETTINGS_SYNC_FLAG_REBOOT) != 0;
+            if (!last_rx_settings_seq_valid || data[21] != last_rx_settings_seq || force_reboot) {
+                last_rx_settings_seq_valid = true;
+                last_rx_settings_seq       = data[21];
+
+                sofle_settings_store_t next = sofle_settings;
+                next.trrs_enabled           = ((data[16] & SETTINGS_SYNC_FLAG_TRRS) != 0) ? 1U : 0U;
+                next.oled_timeout_idx       = data[17];
+                next.rgb_timeout_idx        = data[18];
+                next.oled_brightness_idx    = data[19];
+                sofle_settings_sanitize(&next);
+
+                if (data[20] < SETTING_ITEM_COUNT) {
+                    settings_cursor = data[20];
+                }
+
+                bool ee_changed = (next.trrs_enabled != sofle_settings.trrs_enabled) ||
+                                  (next.oled_timeout_idx != sofle_settings.oled_timeout_idx) ||
+                                  (next.rgb_timeout_idx != sofle_settings.rgb_timeout_idx) ||
+                                  (next.oled_brightness_idx != sofle_settings.oled_brightness_idx);
+                sofle_settings = next;
+                sofle_settings_apply_runtime();
+                if (ee_changed) {
+                    sofle_settings_mark_dirty();
+                }
+                if (force_reboot) {
+                    rgb_presets_flush_if_dirty(true);
+                    sofle_settings_flush_if_dirty(true);
+                    reboot_pending  = true;
+                    reboot_req_time = timer_read32();
+                }
+            }
         }
 
         if ((flags & HALF_FLAG_RGB_CHANGED) != 0) {
@@ -1254,6 +1513,208 @@ static void host_setup_task(void) {
     }
 }
 
+static void settings_fill_sync_pkt(sofle_settings_sync_pkt_t *pkt, bool request_reboot) {
+    memset(pkt, 0, sizeof(*pkt));
+    uint8_t flags = SETTINGS_SYNC_FLAG_VALID;
+    if (sofle_settings.trrs_enabled != 0U) {
+        flags |= SETTINGS_SYNC_FLAG_TRRS;
+    }
+    if (request_reboot) {
+        flags |= SETTINGS_SYNC_FLAG_REBOOT;
+    }
+    pkt->flags               = flags;
+    pkt->oled_timeout_idx    = sofle_settings.oled_timeout_idx;
+    pkt->rgb_timeout_idx     = sofle_settings.rgb_timeout_idx;
+    pkt->oled_brightness_idx = sofle_settings.oled_brightness_idx;
+    pkt->cursor              = settings_cursor;
+    pkt->seq                 = local_settings_seq;
+    pkt->boot_trrs           = boot_trrs_enabled ? 1U : 0U;
+}
+
+static void settings_sync_slave_handler(uint8_t in_buflen, const void *in_data, uint8_t out_buflen, void *out_data) {
+    (void)out_buflen;
+    (void)out_data;
+    if (in_buflen < sizeof(sofle_settings_sync_pkt_t)) {
+        return;
+    }
+    sofle_settings_sync_pkt_t pkt;
+    memcpy(&pkt, in_data, sizeof(pkt));
+    if ((pkt.flags & SETTINGS_SYNC_FLAG_VALID) == 0U) {
+        return;
+    }
+    bool force_reboot = (pkt.flags & SETTINGS_SYNC_FLAG_REBOOT) != 0U;
+    if (!last_rx_settings_seq_valid || pkt.seq != last_rx_settings_seq || force_reboot) {
+        last_rx_settings_seq_valid = true;
+        last_rx_settings_seq       = pkt.seq;
+
+        sofle_settings_store_t next = sofle_settings;
+        next.trrs_enabled           = ((pkt.flags & SETTINGS_SYNC_FLAG_TRRS) != 0U) ? 1U : 0U;
+        next.oled_timeout_idx       = pkt.oled_timeout_idx;
+        next.rgb_timeout_idx        = pkt.rgb_timeout_idx;
+        next.oled_brightness_idx    = pkt.oled_brightness_idx;
+        sofle_settings_sanitize(&next);
+        if (pkt.cursor < SETTING_ITEM_COUNT) {
+            settings_cursor = pkt.cursor;
+        }
+        bool ee_changed = (next.trrs_enabled != sofle_settings.trrs_enabled) ||
+                          (next.oled_timeout_idx != sofle_settings.oled_timeout_idx) ||
+                          (next.rgb_timeout_idx != sofle_settings.rgb_timeout_idx) ||
+                          (next.oled_brightness_idx != sofle_settings.oled_brightness_idx);
+        sofle_settings = next;
+        sofle_settings_apply_runtime();
+        if (ee_changed) {
+            sofle_settings_mark_dirty();
+        }
+        if (force_reboot) {
+            rgb_presets_flush_if_dirty(true);
+            sofle_settings_flush_if_dirty(true);
+            reboot_pending  = true;
+            reboot_req_time = timer_read32();
+        }
+    }
+}
+
+static void request_synced_reboot(void) {
+    local_settings_seq++;
+    rgb_presets_flush_if_dirty(true);
+    sofle_settings_flush_if_dirty(true);
+    if (is_transport_connected()) {
+        sofle_settings_sync_pkt_t pkt;
+        settings_fill_sync_pkt(&pkt, true);
+        transaction_rpc_exec(SETTINGS_SYNC, sizeof(pkt), &pkt, 0, NULL);
+    } else {
+        host_sync_send_state_ex(false, false, false, !lights_disabled, false, true, true);
+    }
+    reboot_pending  = true;
+    reboot_req_time = timer_read32();
+}
+
+static uint8_t wrap_step_u8(uint8_t cur, uint8_t count, int8_t delta) {
+    int16_t v = (int16_t)cur + (int16_t)delta;
+    while (v < 0) {
+        v += (int16_t)count;
+    }
+    return (uint8_t)(v % (int16_t)count);
+}
+
+static void settings_adjust_item(int8_t delta, bool is_confirm) {
+    bool ee_changed = false;
+    switch ((sofle_setting_item_t)settings_cursor) {
+        case SETTING_ITEM_TRRS:
+            sofle_settings.trrs_enabled = (sofle_settings.trrs_enabled == 0U) ? 1U : 0U;
+            ee_changed                  = true;
+            break;
+        case SETTING_ITEM_OLED_TIMEOUT:
+            sofle_settings.oled_timeout_idx = wrap_step_u8(sofle_settings.oled_timeout_idx, OLED_TIMEOUT_PRESET_COUNT, delta);
+            ee_changed                      = true;
+            break;
+        case SETTING_ITEM_RGB_TIMEOUT:
+            sofle_settings.rgb_timeout_idx = wrap_step_u8(sofle_settings.rgb_timeout_idx, RGB_TIMEOUT_PRESET_COUNT, delta);
+            ee_changed                     = true;
+            break;
+        case SETTING_ITEM_OLED_BRIGHTNESS:
+            sofle_settings.oled_brightness_idx = wrap_step_u8(sofle_settings.oled_brightness_idx, OLED_BRIGHTNESS_PRESET_COUNT, delta);
+            ee_changed                         = true;
+            break;
+        case SETTING_ITEM_REBOOT:
+            if (is_confirm) {
+                request_synced_reboot();
+            }
+            return;
+        default:
+            return;
+    }
+    if (ee_changed) {
+        sofle_settings_apply_runtime();
+        sofle_settings_mark_dirty();
+        local_settings_seq++;
+        settings_trrs_dirty = true;
+        if (!is_transport_connected()) {
+            host_sync_send_state_ex(false, false, false, !lights_disabled, false, true, false);
+        }
+    }
+}
+
+static bool settings_esc_absorbed = false;
+
+static bool settings_handle_key(uint16_t keycode, bool pressed) {
+    if (!pressed && settings_esc_absorbed && keycode == KC_ESC) {
+        settings_esc_absorbed = false;
+        return true;
+    }
+    if (!is_keyboard_master() || current_oled_app != OLED_APP_SETTINGS) {
+        return false;
+    }
+    switch (keycode) {
+        case KC_ESC:
+            if (pressed) {
+                settings_esc_absorbed = true;
+                set_oled_app(OLED_APP_KEYMAP);
+                if (!is_transport_connected()) {
+                    host_sync_send_state_ex(false, false, false, !lights_disabled, true, false, false);
+                }
+            }
+            return true;
+
+        case KC_W:
+        case KC_I:
+        case KC_UP:
+        case MS_WHLU:
+            if (pressed) {
+                settings_cursor = wrap_step_u8(settings_cursor, SETTING_ITEM_COUNT, -1);
+                local_settings_seq++;
+                settings_trrs_dirty = true;
+                if (!is_transport_connected()) {
+                    host_sync_send_state_ex(false, false, false, !lights_disabled, false, true, false);
+                }
+            }
+            return true;
+
+        case KC_S:
+        case KC_K:
+        case KC_DOWN:
+        case MS_WHLD:
+            if (pressed) {
+                settings_cursor = wrap_step_u8(settings_cursor, SETTING_ITEM_COUNT, 1);
+                local_settings_seq++;
+                settings_trrs_dirty = true;
+                if (!is_transport_connected()) {
+                    host_sync_send_state_ex(false, false, false, !lights_disabled, false, true, false);
+                }
+            }
+            return true;
+
+        case KC_A:
+        case KC_J:
+        case KC_LEFT:
+        case KC_VOLD:
+            if (pressed) {
+                settings_adjust_item(-1, false);
+            }
+            return true;
+
+        case KC_D:
+        case KC_L:
+        case KC_RIGHT:
+        case KC_VOLU:
+            if (pressed) {
+                settings_adjust_item(1, false);
+            }
+            return true;
+
+        case KC_ENT:
+        case KC_SPC:
+        case KC_MPLY:
+            if (pressed) {
+                settings_adjust_item(1, true);
+            }
+            return true;
+
+        default:
+            return false;
+    }
+}
+
 bool process_record_user(uint16_t keycode, keyrecord_t *record) {
     if ((host_setup_stage != HOST_SETUP_IDLE || host_setup_hold_active) && keycode == KC_ESC && record->event.pressed) {
         host_setup_abort();
@@ -1280,6 +1741,9 @@ bool process_record_user(uint16_t keycode, keyrecord_t *record) {
                 host_sync_send_state(false, false, false, true, false);
             }
         }
+    }
+    if (settings_handle_key(keycode, record->event.pressed)) {
+        return false;
     }
     if (keycode == HA_HEX_TOGG) {
         if (record->event.pressed) {
@@ -1322,6 +1786,9 @@ void keyboard_post_init_user(void) {
     gpio_set_pin_output(USR_LED_PIN);
     gpio_set_pin_input_high(USR_BTN_PIN);
     transaction_register_rpc(USR_BTN_SYNC, usr_btn_sync_slave_handler);
+    transaction_register_rpc(SETTINGS_SYNC, settings_sync_slave_handler);
+
+    sofle_settings_load_or_init();
 
 #if defined(RGB_MATRIX_ENABLE)
     if (is_keyboard_master()) {
@@ -1354,6 +1821,7 @@ void keyboard_post_init_user(void) {
 
 void eeconfig_init_user(void) {
     rgb_presets_init_defaults(true);
+    sofle_settings_init_defaults(true);
 #ifdef RGB_MATRIX_ENABLE
     rgb_mode_preset_t p = rgb_presets_get(RGB_MATRIX_DEFAULT_MODE);
     tracked_rgb_mode    = RGB_MATRIX_DEFAULT_MODE;
@@ -1368,6 +1836,7 @@ bool shutdown_user(bool jump_to_bootloader) {
     (void)jump_to_bootloader;
     sofle_wdt_disable();
     rgb_presets_flush_if_dirty(true);
+    sofle_settings_flush_if_dirty(true);
     return true;
 }
 
@@ -1459,13 +1928,71 @@ void notify_usb_device_state_change_user(struct usb_device_state state) {
     }
 }
 
+static void apply_runtime_idle_timeouts(void) {
+    if (lights_disabled) {
+        if (is_oled_on()) {
+            oled_off();
+        }
+#ifdef RGB_MATRIX_ENABLE
+        rgb_idle_timed_out = false;
+#endif
+        return;
+    }
+
+#ifdef SOFLE_USB_RECOVERY_ENABLED
+    bool is_usb_suspended = is_keyboard_master() && USB_STATE_IS_SUSPENDED();
+#else
+    bool is_usb_suspended = false;
+#endif
+
+    if (!is_usb_suspended) {
+        uint32_t oled_to = oled_timeout_ms_table[sofle_settings.oled_timeout_idx];
+        if (oled_to > 0UL && last_input_activity_elapsed() >= oled_to) {
+            if (is_oled_on()) {
+                oled_off();
+            }
+        } else {
+            if (!is_oled_on()) {
+                oled_on();
+            }
+        }
+    }
+
+#ifdef RGB_MATRIX_ENABLE
+    if (is_keyboard_master() && !is_usb_suspended) {
+        uint32_t rgb_to = rgb_timeout_ms_table[sofle_settings.rgb_timeout_idx];
+        if (rgb_to == 0UL) {
+            if (rgb_idle_timed_out) {
+                rgb_idle_timed_out = false;
+                rgb_matrix_set_suspend_state(false);
+            }
+        } else if (last_input_activity_elapsed() >= rgb_to) {
+            if (!rgb_idle_timed_out) {
+                rgb_idle_timed_out = true;
+                rgb_matrix_set_suspend_state(true);
+            }
+        } else if (rgb_idle_timed_out) {
+            rgb_idle_timed_out = false;
+            rgb_matrix_set_suspend_state(false);
+        }
+    }
+#endif
+}
+
 void housekeeping_task_user(void) {
     sofle_wdt_feed();
+    if (reboot_pending && timer_elapsed32(reboot_req_time) >= RAW_BOOTLOADER_DELAY_MS) {
+        reboot_pending = false;
+        oled_off();
+        mcu_reset();
+        return;
+    }
     if (is_keyboard_master()) {
         if (bootloader_pending && timer_elapsed32(bootloader_req_time) >= RAW_BOOTLOADER_DELAY_MS) {
             bootloader_pending = false;
             sofle_wdt_disable();
             rgb_presets_flush_if_dirty(true);
+            sofle_settings_flush_if_dirty(true);
             oled_off();
             reset_keyboard();
             return;
@@ -1476,7 +2003,7 @@ void housekeeping_task_user(void) {
         if (USB_STATE_IS_ACTIVE()) {
             usb_unconfigured_active = false;
 #    ifdef RGB_MATRIX_ENABLE
-            if (!lights_disabled && rgb_matrix_get_suspend_state()) {
+            if (!lights_disabled && !rgb_idle_timed_out && rgb_matrix_get_suspend_state()) {
                 wake_local_displays_and_rgb();
             }
 #    endif
@@ -1536,7 +2063,7 @@ void housekeeping_task_user(void) {
                         wake_local_displays_and_rgb();
                     }
                     if (!trrs_connected) {
-                        host_sync_send_state(false, false, false, !lights_disabled, true);
+                        host_sync_send_state_ex(false, false, false, !lights_disabled, true, true, false);
                     }
                 }
             }
@@ -1570,7 +2097,8 @@ void housekeeping_task_user(void) {
                     pkt.peer_enc_cw  = KC_NO;
                 }
 
-                bool keys_changed = (memcmp(pkt.keys, last_sent_keys, sizeof(pkt.keys)) != 0) || (pkt.enc_ccw != last_sent_ccw) || (pkt.enc_cw != last_sent_cw) || (pkt.peer_enc_ccw != last_sent_peer_ccw) || (pkt.peer_enc_cw != last_sent_peer_cw);
+                bool keys_changed       = (memcmp(pkt.keys, last_sent_keys, sizeof(pkt.keys)) != 0) || (pkt.enc_ccw != last_sent_ccw) || (pkt.enc_cw != last_sent_cw) || (pkt.peer_enc_ccw != last_sent_peer_ccw) || (pkt.peer_enc_cw != last_sent_peer_cw);
+                bool send_settings_sync = settings_trrs_dirty || (periodic_full_sync_count >= 12);
                 periodic_full_sync_count++;
 
                 if (keys_changed || periodic_full_sync_count >= 12) {
@@ -1584,6 +2112,14 @@ void housekeeping_task_user(void) {
                     }
                 } else {
                     transaction_rpc_exec(USR_BTN_SYNC, sizeof(pkt.hdr), &pkt.hdr, sizeof(slave_btn), &slave_btn);
+                }
+
+                if (send_settings_sync) {
+                    sofle_settings_sync_pkt_t spkt;
+                    settings_fill_sync_pkt(&spkt, false);
+                    if (transaction_rpc_exec(SETTINGS_SYNC, sizeof(spkt), &spkt, 0, NULL)) {
+                        settings_trrs_dirty = false;
+                    }
                 }
 
                 // Slave GP24 over TRRS: Left toggles OLED & RGB lights, Right cycles OLED app/mode.
@@ -1608,11 +2144,25 @@ void housekeeping_task_user(void) {
         // Caps Lock indicator on non-master half over TRRS
         bool caps = slave_has_hdr ? ((slave_hdr_state.flags & SLAVE_HDR_CAPS_LOCK) != 0) : host_keyboard_led_state().caps_lock;
         gpio_write_pin(USR_LED_PIN, caps);
+
+        // Orphaned slave escape hatch: pressing GP24 before any TRRS sync triggers full-chip reboot to retry USB
+        static uint16_t orphan_poll_timer = 0;
+        static bool     last_orphan_btn   = false;
+        if (timer_elapsed(orphan_poll_timer) >= 20) {
+            orphan_poll_timer = timer_read();
+            bool orphan_btn   = !gpio_read_pin(USR_BTN_PIN);
+            if (!slave_has_hdr && orphan_btn && !last_orphan_btn) {
+                last_orphan_btn = true;
+                oled_off();
+                mcu_reset();
+                return;
+            }
+            last_orphan_btn = orphan_btn;
+        }
     }
 
-    if (lights_disabled && is_oled_on()) {
-        oled_off();
-    }
+    sofle_settings_flush_if_dirty(false);
+    apply_runtime_idle_timeouts();
 }
 
 #ifdef OLED_ENABLE
@@ -1876,6 +2426,7 @@ static void get_glyph3x7(char c, uint8_t out[3]) {
         case ':': out[0] = 0x00; out[1] = 0x14; out[2] = 0x00; break;
         case '#': out[0] = 0x14; out[1] = 0x7F; out[2] = 0x14; break;
         case '.': out[0] = 0x00; out[1] = 0x60; out[2] = 0x00; break;
+        case '*': out[0] = 0x14; out[1] = 0x08; out[2] = 0x14; break;
         case ' ': out[0] = 0x00; out[1] = 0x00; out[2] = 0x00; break;
         default:  out[0] = 0x02; out[1] = 0x59; out[2] = 0x06; break;
     }
@@ -2547,21 +3098,33 @@ static const uint8_t oled_col_x[6]     = {0, 11, 22, 33, 44, 55};
 static const uint8_t oled_stagger_l[6] = {4, 4, 2, 0, 2, 3};
 static const uint8_t oled_stagger_r[6] = {3, 2, 0, 2, 4, 4};
 
-static void format_layer_conn_header(uint8_t top_layer, oled_conn_mode_t conn_mode, char hdr[7]) {
-    static const char PROGMEM conn_names[4][5] = {
+static const char *get_conn_mode_name(oled_conn_mode_t conn_mode, char buf[5]) {
+    static const char PROGMEM conn_names[5][5] = {
         "TRRS",
         "SYNC",
         "WAIT",
         "N/C",
+        "SLV?",
     };
-    const char *cname = (conn_mode <= OLED_CONN_DISC) ? conn_names[conn_mode] : "N/C";
-    hdr[0]            = (top_layer < 10) ? (char)('0' + top_layer) : '?';
-    hdr[1]            = ':';
-    uint8_t hlen      = 2;
-    for (uint8_t i = 0; i < 4; i++) {
-        char ch = (conn_mode <= OLED_CONN_DISC) ? (char)pgm_read_byte(&cname[i]) : cname[i];
+    const char *cname = (conn_mode <= OLED_CONN_SLAVE_WAIT) ? conn_names[conn_mode] : conn_names[OLED_CONN_DISC];
+    uint8_t     i     = 0;
+    for (; i < 4; i++) {
+        char ch = (char)pgm_read_byte(&cname[i]);
         if (ch == '\0') break;
-        hdr[hlen++] = ch;
+        buf[i] = ch;
+    }
+    buf[i] = '\0';
+    return buf;
+}
+
+static void format_layer_conn_header(uint8_t top_layer, oled_conn_mode_t conn_mode, char hdr[7]) {
+    char cname[5];
+    get_conn_mode_name(conn_mode, cname);
+    hdr[0]       = (top_layer < 10) ? (char)('0' + top_layer) : '?';
+    hdr[1]       = ':';
+    uint8_t hlen = 2;
+    for (uint8_t i = 0; cname[i] != '\0' && i < 4; i++) {
+        hdr[hlen++] = cname[i];
     }
     hdr[hlen] = '\0';
 }
@@ -2667,6 +3230,12 @@ typedef struct {
     uint8_t          rgb_s;
     uint8_t          rgb_v;
     uint8_t          rgb_speed;
+    uint8_t          settings_trrs;
+    uint8_t          settings_boot_trrs;
+    uint8_t          settings_oled_to_idx;
+    uint8_t          settings_rgb_to_idx;
+    uint8_t          settings_oled_bri_idx;
+    uint8_t          settings_cursor;
 } oled_app_ctx_t;
 
 typedef void (*oled_app_render_fn)(uint8_t *fb, const oled_app_ctx_t *ctx);
@@ -3077,9 +3646,176 @@ static void render_oled_app_rgb_info(uint8_t *fb, const oled_app_ctx_t *ctx) {
     }
 }
 
+static void format_setting_item_value(uint8_t item, const oled_app_ctx_t *ctx, char out[6]) {
+    static const char *const oled_to_labels[OLED_TIMEOUT_PRESET_COUNT]   = {"OFF", "15S", "30S", "1M", "2M", "5M"};
+    static const char *const rgb_to_labels[RGB_TIMEOUT_PRESET_COUNT]     = {"OFF", "30S", "1M", "2M", "5M", "10M", "15M"};
+    static const char *const oled_bri_labels[OLED_BRIGHTNESS_PRESET_COUNT] = {"25%", "50%", "75%", "100%"};
+
+    switch ((sofle_setting_item_t)item) {
+        case SETTING_ITEM_TRRS:
+            if (ctx->settings_trrs != ctx->settings_boot_trrs) {
+                copy_short_str(out, ctx->settings_trrs ? "ON*" : "OFF*", 6);
+            } else {
+                copy_short_str(out, ctx->settings_trrs ? "ON" : "OFF", 6);
+            }
+            return;
+        case SETTING_ITEM_OLED_TIMEOUT: {
+            uint8_t idx = (ctx->settings_oled_to_idx < OLED_TIMEOUT_PRESET_COUNT) ? ctx->settings_oled_to_idx : 2U;
+            copy_short_str(out, oled_to_labels[idx], 6);
+            return;
+        }
+        case SETTING_ITEM_RGB_TIMEOUT: {
+            uint8_t idx = (ctx->settings_rgb_to_idx < RGB_TIMEOUT_PRESET_COUNT) ? ctx->settings_rgb_to_idx : 0U;
+            copy_short_str(out, rgb_to_labels[idx], 6);
+            return;
+        }
+        case SETTING_ITEM_OLED_BRIGHTNESS: {
+            uint8_t idx = (ctx->settings_oled_bri_idx < OLED_BRIGHTNESS_PRESET_COUNT) ? ctx->settings_oled_bri_idx : 3U;
+            copy_short_str(out, oled_bri_labels[idx], 6);
+            return;
+        }
+        case SETTING_ITEM_REBOOT:
+            copy_short_str(out, "GO", 6);
+            return;
+        default:
+            copy_short_str(out, "-", 6);
+            return;
+    }
+}
+
+static void render_oled_settings_left(uint8_t *fb, const oled_app_ctx_t *ctx) {
+    memset(fb, 0, OLED_MATRIX_SIZE);
+
+    fb_draw_text3x7(fb, 0, 1, "SET", false);
+    if (ctx->settings_trrs != ctx->settings_boot_trrs) {
+        fb_fill_rect(fb, 15, 0, 15, 9, true);
+        fb_draw_text3x7(fb, 17, 1, "RST", true);
+    }
+
+    char page[10];
+    format_ratio_str((uint8_t)(ctx->app + 1), OLED_APP_COUNT, page);
+    uint8_t pw = fb_measure_text3x7(page);
+    fb_draw_text3x7(fb, (uint8_t)(OLED_PORTRAIT_W - pw), 1, page, false);
+
+    fb_draw_hline(fb, 0, 10, OLED_PORTRAIT_W, false);
+
+    static const char *const item_labels[SETTING_ITEM_COUNT] = {
+        "TRRS",
+        "OLED T",
+        "RGB T",
+        "O.BRI",
+        "REBOOT",
+    };
+
+    for (uint8_t i = 0; i < SETTING_ITEM_COUNT; i++) {
+        uint8_t ry  = (uint8_t)(14 + i * 20);
+        bool    sel = (ctx->settings_cursor == i);
+        char    val[6];
+        format_setting_item_value(i, ctx, val);
+        uint8_t vw = fb_measure_text3x7(val);
+        uint8_t vx = (OLED_PORTRAIT_W > (uint8_t)(vw + 2)) ? (uint8_t)(62 - vw) : 2;
+        if (sel) {
+            fb_fill_rect(fb, 0, ry, OLED_PORTRAIT_W, 17, true);
+            fb_draw_text3x7(fb, 2, (uint8_t)(ry + 5), ">", true);
+            fb_draw_text3x7(fb, 7, (uint8_t)(ry + 5), item_labels[i], true);
+            fb_draw_text3x7(fb, vx, (uint8_t)(ry + 5), val, true);
+        } else {
+            fb_draw_text3x7(fb, 7, (uint8_t)(ry + 5), item_labels[i], false);
+            fb_draw_text3x7(fb, vx, (uint8_t)(ry + 5), val, false);
+        }
+    }
+
+    fb_draw_hline(fb, 0, 117, OLED_PORTRAIT_W, true);
+    char hdr[7];
+    format_layer_conn_header(ctx->top_layer, ctx->conn_mode, hdr);
+    fb_draw_text3x7(fb, 0, 120, hdr, false);
+    uint8_t aw = fb_measure_text3x7("R:APP");
+    fb_draw_text3x7(fb, (uint8_t)(OLED_PORTRAIT_W - aw), 120, "R:APP", false);
+}
+
+static void render_oled_settings_right(uint8_t *fb, const oled_app_ctx_t *ctx) {
+    memset(fb, 0, OLED_MATRIX_SIZE);
+
+    fb_fill_rect(fb, 0, 0, 15, 9, true);
+    fb_draw_text3x7(fb, 2, 1, "SET", true);
+    fb_draw_text3x7(fb, 17, 1, "CTRL", false);
+
+    char page[10];
+    format_ratio_str((uint8_t)(ctx->app + 1), OLED_APP_COUNT, page);
+    uint8_t pw = fb_measure_text3x7(page);
+    fb_draw_text3x7(fb, (uint8_t)(OLED_PORTRAIT_W - pw), 1, page, false);
+
+    fb_draw_hline(fb, 0, 10, OLED_PORTRAIT_W, false);
+
+    fb_draw_rect(fb, 0, 13, OLED_PORTRAIT_W, 31);
+    fb_draw_text3x7(fb, 3, 16, ctx->settings_boot_trrs ? "BOOT:TRRS" : "BOOT:USB", false);
+
+    char cname[5];
+    get_conn_mode_name(ctx->conn_mode, cname);
+    char link_line[12];
+    copy_short_str(link_line, "LINK:", sizeof(link_line));
+    copy_short_str(link_line + 5, cname, (uint8_t)(sizeof(link_line) - 5));
+    fb_draw_text3x7(fb, 3, 25, link_line, false);
+
+    if (ctx->settings_trrs != ctx->settings_boot_trrs) {
+        const char *rst_msg = "REBOOT TO SET";
+        uint8_t     rw      = fb_measure_text3x7(rst_msg);
+        uint8_t     rx      = (OLED_PORTRAIT_W > rw) ? (uint8_t)((OLED_PORTRAIT_W - rw) / 2) : 2;
+        fb_fill_rect(fb, 2, 33, (uint8_t)(OLED_PORTRAIT_W - 4), 9, true);
+        fb_draw_text3x7(fb, rx, 34, rst_msg, true);
+    } else {
+        static const char *const short_tags[SETTING_ITEM_COUNT] = {">TRRS:", ">OLED:", ">RGB:", ">OBRI:", ">REBOOT:"};
+        uint8_t                  sel                            = (ctx->settings_cursor < SETTING_ITEM_COUNT) ? ctx->settings_cursor : 0U;
+        char                     val[6];
+        if (sel == SETTING_ITEM_REBOOT) {
+            copy_short_str(val, "ENT", sizeof(val));
+        } else {
+            format_setting_item_value(sel, ctx, val);
+        }
+        char    summary[16];
+        uint8_t tag_len = (uint8_t)strlen(short_tags[sel]);
+        copy_short_str(summary, short_tags[sel], sizeof(summary));
+        copy_short_str(summary + tag_len, val, (uint8_t)(sizeof(summary) - tag_len));
+        fb_draw_text3x7(fb, 3, 34, summary, false);
+    }
+
+    fb_draw_hline(fb, 0, 47, OLED_PORTRAIT_W, true);
+
+    fb_draw_text3x7(fb, 0, 50, "UP/DN:W/S I/K", false);
+    fb_draw_text3x7(fb, 0, 60, "EDIT :A/D J/L", false);
+    fb_draw_text3x7(fb, 0, 70, "APPLY:ENT/SPC", false);
+    fb_draw_text3x7(fb, 0, 80, "EXIT :ESC/USR", false);
+    fb_draw_text3x7(fb, 0, 90, "SAVED TO EE", false);
+
+    fb_draw_hline(fb, 0, 102, OLED_PORTRAIT_W, true);
+
+    static const char *const enc_help[2] = {"KNB:SEL", "KNB:VAL"};
+    static const char        side_ch[2][2] = {"L", "R"};
+    uint8_t                  w0          = (uint8_t)(7 + fb_measure_text3x7(enc_help[0]));
+    uint8_t                  w1          = (uint8_t)(7 + fb_measure_text3x7(enc_help[1]));
+    uint8_t                  max_w       = (w0 > w1) ? w0 : w1;
+    uint8_t                  ex          = (OLED_PORTRAIT_W > max_w) ? (uint8_t)((OLED_PORTRAIT_W - max_w) / 2) : 0;
+
+    for (uint8_t i = 0; i < 2; i++) {
+        uint8_t py = (uint8_t)(105 + i * 11);
+        fb_fill_rect(fb, ex, py, 5, 9, true);
+        fb_draw_text3x7(fb, (uint8_t)(ex + 1), (uint8_t)(py + 1), side_ch[i], true);
+        fb_draw_text3x7(fb, (uint8_t)(ex + 7), (uint8_t)(py + 1), enc_help[i], false);
+    }
+}
+
+static void render_oled_app_settings(uint8_t *fb, const oled_app_ctx_t *ctx) {
+    if (ctx->is_left) {
+        render_oled_settings_left(fb, ctx);
+    } else {
+        render_oled_settings_right(fb, ctx);
+    }
+}
+
 static const oled_app_render_fn oled_apps[OLED_APP_COUNT] = {
     [OLED_APP_KEYMAP]   = render_oled_app_keymap,
     [OLED_APP_RGB_INFO] = render_oled_app_rgb_info,
+    [OLED_APP_SETTINGS] = render_oled_app_settings,
 };
 
 typedef struct {
@@ -3122,8 +3858,10 @@ bool oled_task_user(void) {
         layer_state_t active_mask = layer_state | default_layer_state;
         ctx.top_layer             = get_highest_layer(active_mask);
         ctx.mods                  = get_local_mods();
-        if (is_transport_connected() || !is_keyboard_master()) {
+        if (is_transport_connected()) {
             ctx.conn_mode = OLED_CONN_TRRS;
+        } else if (!is_keyboard_master()) {
+            ctx.conn_mode = slave_has_hdr ? OLED_CONN_TRRS : OLED_CONN_SLAVE_WAIT;
         } else {
             ctx.mods |= remote_mods;
             if (host_service_connected && host_peer_connected) {
@@ -3155,6 +3893,13 @@ bool oled_task_user(void) {
         ctx.rgb_speed  = rgb_matrix_get_speed();
     }
 #endif
+
+    ctx.settings_trrs         = sofle_settings.trrs_enabled;
+    ctx.settings_boot_trrs    = boot_trrs_enabled ? 1U : 0U;
+    ctx.settings_oled_to_idx  = sofle_settings.oled_timeout_idx;
+    ctx.settings_rgb_to_idx   = sofle_settings.rgb_timeout_idx;
+    ctx.settings_oled_bri_idx = sofle_settings.oled_brightness_idx;
+    ctx.settings_cursor       = settings_cursor;
 
     if (!oled_cache.valid || memcmp(&oled_cache.ctx, &ctx, sizeof(ctx)) != 0) {
         oled_apps[ctx.app](oled_frame, &ctx);
