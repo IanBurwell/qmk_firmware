@@ -24,6 +24,10 @@
 #    include "rgb_matrix.h"
 #endif
 
+#if defined(OLED_ENABLE) && defined(OLED_TRANSPORT_I2C)
+#    include "i2c_master.h"
+#endif
+
 #ifdef OS_DETECTION_ENABLE
 #    include "os_detection.h"
 #endif
@@ -156,17 +160,17 @@ const uint16_t PROGMEM keymaps[][MATRIX_ROWS][MATRIX_COLS] = {
     ),
     [_LOWER] = LAYOUT(
         _______,  KC_F1,    KC_F2,    KC_F3,    KC_F4,    KC_F5,                              KC_F6,    KC_F7,    KC_F8,    KC_F9,    KC_F10,   KC_F11,
-        KC_GRV,   KC_1,     KC_2,     KC_3,     KC_4,     KC_5,                               KC_6,     KC_7,     KC_8,     KC_9,     KC_0,     KC_F12,
+        KC_TILD,  KC_1,     KC_2,     KC_3,     KC_4,     KC_5,                               KC_6,     KC_7,     KC_8,     KC_9,     KC_0,     KC_F12,
         _______,  KC_EXLM,  KC_AT,    KC_HASH,  KC_DLR,   KC_PERC,                            KC_CIRC,  KC_AMPR,  KC_ASTR,  KC_LPRN,  KC_RPRN,  KC_PIPE,
-        _______,  KC_UNDS,  KC_MINS,  KC_PLUS,  KC_EQL,   XXXXXXX,  _______,        _______,  KC_LCBR,  KC_RCBR,  KC_LBRC,  KC_RBRC,  KC_BSLS,  _______,
-                            _______,  _______,  _______,  _______,  _______,        _______,  _______,  _______,  _______,  _______
+        _______,  KC_UNDS,  KC_MINS,  KC_PLUS,  KC_EQL,   HA_HEX_TOGG, _______,     _______,  KC_LCBR,  KC_RCBR,  KC_LBRC,  KC_RBRC,  KC_BSLS,  _______,
+                            _______,  _______,  _______,  _______,  KC_ENT,         _______,  _______,  _______,  _______,  _______
     ),
     [_RAISE] = LAYOUT(
         _______,  _______,  _______,  _______,  _______,  _______,                            _______,  _______,  _______,  _______,  _______,  HOST_SYNC_SETUP,
         _______,  KC_INS,   KC_PSCR,  KC_APP,   KC_CAPS,  A(KC_F4),                           KC_HOME,  C(KC_LEFT), KC_UP,  C(KC_RGHT), KC_END, C(KC_BSPC),
         _______,  G(KC_1),  G(KC_2),  G(KC_3),  G(KC_4),  KC_CALC,                            KC_PGUP,  KC_LEFT,  KC_DOWN,  KC_RGHT,  KC_BSPC,  KC_DEL,
-        _______,  C(KC_Z),  C(KC_X),  C(KC_C),  C(KC_V),  G(KC_DOT), _______,       _______,  KC_PGDN,  KC_MPRV,  KC_MPLY,  KC_MNXT,  XXXXXXX,  _______,
-                            _______,  _______,  _______,  _______,  _______,        _______,  _______,  _______,  _______,  _______
+        _______,  C(KC_Z),  C(KC_X),  C(KC_C),  C(KC_V),  G(KC_DOT), _______,       _______,  KC_PGDN,  KC_MPRV,  KC_MPLY,  KC_MNXT,  WIN_AUD_SWP, _______,
+                            _______,  _______,  _______,  _______,  _______,        KC_SPC,   _______,  _______,  _______,  _______
     ),
     [_ADJUST] = LAYOUT(
         QK_BOOT,  XXXXXXX,  XXXXXXX,  XXXXXXX,  XXXXXXX,  XXXXXXX,                            RM_HUED,  RM_HUEU,  RM_SATD,  RM_SATU,  XXXXXXX,  XXXXXXX,
@@ -3825,6 +3829,27 @@ typedef struct {
 
 static oled_render_cache_t oled_cache                   = {0};
 static uint8_t             oled_frame[OLED_MATRIX_SIZE] = {0};
+static bool                oled_boot_blank              = true;
+
+#    ifdef OLED_TRANSPORT_I2C
+#        define SOFLE_OLED_I2C_CMD          0x00U
+#        define SOFLE_OLED_CMD_DEACT_SCROLL 0x2EU
+#        define SOFLE_OLED_CMD_DISPLAY_ON   0xAFU
+
+bool oled_send_cmd(const uint8_t *data, uint16_t size) {
+    uint16_t tx_size = size;
+    if (oled_boot_blank && data != NULL && size >= 2U && data[0] == SOFLE_OLED_I2C_CMD && data[size - 1U] == SOFLE_OLED_CMD_DISPLAY_ON) {
+        if (size == 2U) {
+            return true;
+        }
+        if (data[size - 2U] == SOFLE_OLED_CMD_DEACT_SCROLL) {
+            tx_size = (uint16_t)(size - 1U);
+        }
+    }
+    i2c_status_t status = i2c_transmit((OLED_DISPLAY_ADDRESS << 1), data, tx_size, OLED_I2C_TIMEOUT);
+    return (status == I2C_STATUS_SUCCESS);
+}
+#    endif
 
 bool oled_task_user(void) {
     if (lights_disabled) {
@@ -3909,6 +3934,12 @@ bool oled_task_user(void) {
 
     oled_set_cursor(0, 0);
     oled_write_raw((const char *)oled_frame, OLED_MATRIX_SIZE);
+    if (oled_boot_blank) {
+        oled_render_dirty(true);
+        oled_boot_blank = false;
+        oled_off();
+        oled_on();
+    }
     return false;
 }
 

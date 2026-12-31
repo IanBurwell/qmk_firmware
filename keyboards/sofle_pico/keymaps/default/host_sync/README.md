@@ -98,7 +98,7 @@ When both halves are plugged in via USB, you can update both boards sequentially
 
 ## Home Assistant Hex Lights (`_ADJUST + F`)
 
-Pressing the Left home-row index key (`F`, rendered as a light bulb icon on the OLED) while `_ADJUST` is active (either by holding `LOWER + RAISE` or while in RGB Info OLED mode) sends a Raw HID host action packet (`RAW_MSG_HOST_ACTION = 0x05`, action `1`) over USB to `sofle_sync.py`, which fires an asynchronous `POST` request to `https://home-assistant.zuul-diphda.ts.net/` without blocking key syncing. This works in both Dual-USB mode and TRRS mode whenever `sofle_sync.py` is running on the host connected to the master half.
+Pressing the Left home-row index key (`F`, rendered as a light bulb icon on the OLED) while `_ADJUST` is active (either by holding `LOWER + RAISE` or while in RGB Info OLED mode) sends a Raw HID host action packet (`RAW_MSG_HOST_ACTION = 0x05`, action `1`) over USB to `sofle_sync.py`, which fires an asynchronous `POST` request to `https://ha.ianburwell.com/` without blocking key syncing. This works in both Dual-USB mode and TRRS mode whenever `sofle_sync.py` is running on the host connected to the master half.
 
 ### 1. Add a Webhook trigger to `automation.toggle_hex_lights`
 
@@ -117,7 +117,7 @@ Copy `ha_config.example.json` to `ha_config.json` (gitignored via `host_sync/.gi
 
 ```json
 {
-  "base_url": "https://home-assistant.zuul-diphda.ts.net",
+  "base_url": "https://ha.ianburwell.com",
   "webhook_id": "toggle_hex_lights",
   "entity_id": "light.h6061",
   "timeout_s": 5.0

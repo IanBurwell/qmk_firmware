@@ -52,7 +52,7 @@ HOST_AUDIO_SPEAKER = 2
 AUDIO_POLL_INTERVAL_S = 2.0
 BOOTLOADER_MAGIC = b"BOOT"
 
-DEFAULT_HA_URL = "https://home-assistant.zuul-diphda.ts.net"
+DEFAULT_HA_URL = "https://ha.ianburwell.com"
 DEFAULT_HA_WEBHOOK_ID = "toggle_hex_lights"
 DEFAULT_HA_ENTITY_ID = "light.h6061"
 DEFAULT_HA_TIMEOUT_S = 5.0

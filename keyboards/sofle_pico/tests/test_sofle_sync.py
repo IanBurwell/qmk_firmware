@@ -456,7 +456,7 @@ class SofleSyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             missing_path = os.path.join(tmp, "missing.json")
             cfg_default = sofle_sync.load_ha_config(config_path=missing_path, env={})
-            self.assertEqual(cfg_default.base_url, "https://home-assistant.zuul-diphda.ts.net")
+            self.assertEqual(cfg_default.base_url, "https://ha.ianburwell.com")
             self.assertEqual(cfg_default.webhook_id, "toggle_hex_lights")
             self.assertEqual(cfg_default.token, "")
             self.assertEqual(cfg_default.entity_id, "light.h6061")
@@ -510,15 +510,15 @@ class SofleSyncTests(unittest.TestCase):
 
     def test_build_ha_request_webhook_and_rest_fallbacks(self):
         wh_cfg = sofle_sync.HomeAssistantConfig(
-            base_url="https://home-assistant.zuul-diphda.ts.net/",
+            base_url="https://ha.ianburwell.com/",
             webhook_id="my secret/hook",
             entity_id="light.h6061",
         )
         req, display = sofle_sync.build_ha_request(wh_cfg, side="left")
-        self.assertEqual(req.full_url, "https://home-assistant.zuul-diphda.ts.net/api/webhook/my%20secret%2Fhook")
+        self.assertEqual(req.full_url, "https://ha.ianburwell.com/api/webhook/my%20secret%2Fhook")
         self.assertEqual(req.get_method(), "POST")
         self.assertNotIn("Authorization", {k.title(): v for k, v in req.header_items()})
-        self.assertEqual(display, "https://home-assistant.zuul-diphda.ts.net/api/webhook/<configured>")
+        self.assertEqual(display, "https://ha.ianburwell.com/api/webhook/<configured>")
         self.assertNotIn("my secret", display)
         body = json.loads(req.data.decode("utf-8"))
         self.assertEqual(
@@ -527,25 +527,25 @@ class SofleSyncTests(unittest.TestCase):
         )
 
         rest_light_cfg = sofle_sync.HomeAssistantConfig(
-            base_url="https://home-assistant.zuul-diphda.ts.net",
+            base_url="https://ha.ianburwell.com",
             webhook_id="",
             token="super-secret-tok",
             entity_id="light.h6061",
         )
         req_l, disp_l = sofle_sync.build_ha_request(rest_light_cfg, side="right")
-        self.assertEqual(req_l.full_url, "https://home-assistant.zuul-diphda.ts.net/api/services/light/toggle")
+        self.assertEqual(req_l.full_url, "https://ha.ianburwell.com/api/services/light/toggle")
         self.assertEqual(req_l.get_header("Authorization"), "Bearer super-secret-tok")
         self.assertEqual(json.loads(req_l.data.decode("utf-8")), {"entity_id": "light.h6061"})
         self.assertNotIn("super-secret-tok", disp_l)
 
         rest_auto_cfg = sofle_sync.HomeAssistantConfig(
-            base_url="https://home-assistant.zuul-diphda.ts.net",
+            base_url="https://ha.ianburwell.com",
             webhook_id="",
             token="super-secret-tok",
             entity_id="automation.toggle_hex_lights",
         )
         req_a, _ = sofle_sync.build_ha_request(rest_auto_cfg, side="cli")
-        self.assertEqual(req_a.full_url, "https://home-assistant.zuul-diphda.ts.net/api/services/automation/trigger")
+        self.assertEqual(req_a.full_url, "https://ha.ianburwell.com/api/services/automation/trigger")
         self.assertEqual(json.loads(req_a.data.decode("utf-8")), {"entity_id": "automation.toggle_hex_lights"})
 
         with self.assertRaises(ValueError):

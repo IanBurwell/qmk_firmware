@@ -28,8 +28,13 @@
 #define ENABLE_RGB_MATRIX_GRADIENT_UP_DOWN_VAL
 #define ENABLE_RGB_MATRIX_RAINBOW_MOVING_CHEVRON
 #define OLED_ENABLE
+#define OLED_TRANSPORT_I2C
+#define OLED_DISPLAY_ADDRESS 0x3C
+#define OLED_I2C_TIMEOUT 100
 #define OLED_MATRIX_SIZE 1024
 #define RAW_EPSIZE 32
+typedef int16_t i2c_status_t;
+#define I2C_STATUS_SUCCESS (0)
 
 #define GP24 24
 #define GP25 25
@@ -107,6 +112,12 @@ static uint32_t sim_activity_triggers = 0;
 static bool sim_oled_is_on = true;
 static uint8_t sim_oled_brightness = 255;
 static uint32_t sim_oled_brightness_calls = 0;
+static uint32_t sim_i2c_tx_count = 0;
+static uint16_t sim_i2c_last_len = 0;
+static uint8_t sim_i2c_last_buf[32] = {0};
+static bool sim_oled_hw_panel_on = false;
+static uint32_t sim_oled_render_dirty_all_calls = 0;
+static bool sim_oled_panel_on_during_last_flush = true;
 static bool sim_rgb_suspended = false;
 static uint8_t sim_oled_hw_fb[OLED_MATRIX_SIZE];
 static slave_callback_t registered_rpc_cb = NULL;
@@ -392,8 +403,55 @@ static void raw_hid_send(uint8_t *data, uint8_t length) {
     raw_hid_tx_count++;
 }
 
-static void oled_on(void) { sim_oled_is_on = true; }
-static void oled_off(void) { sim_oled_is_on = false; }
+static i2c_status_t i2c_transmit(uint8_t address, const uint8_t *data, uint16_t length, uint16_t timeout) {
+    (void)timeout;
+    assert(address == (OLED_DISPLAY_ADDRESS << 1));
+    sim_i2c_tx_count++;
+    sim_i2c_last_len = length;
+    memset(sim_i2c_last_buf, 0, sizeof(sim_i2c_last_buf));
+    if (data != NULL && length > 0U) {
+        uint16_t copy_len = (length < sizeof(sim_i2c_last_buf)) ? length : (uint16_t)sizeof(sim_i2c_last_buf);
+        memcpy(sim_i2c_last_buf, data, copy_len);
+        if (data[0] == 0x00U && length >= 2U) {
+            uint8_t last_cmd = data[length - 1U];
+            if (last_cmd == 0xAFU && (length == 2U || data[length - 2U] == 0x2EU)) {
+                sim_oled_hw_panel_on = true;
+            } else if (last_cmd == 0xAEU && length == 2U) {
+                sim_oled_hw_panel_on = false;
+            }
+        }
+    }
+    return I2C_STATUS_SUCCESS;
+}
+
+bool oled_send_cmd(const uint8_t *data, uint16_t size);
+static bool oled_on(void) {
+    static const uint8_t display_on[] = {0x00, 0xAF};
+    if (!sim_oled_is_on) {
+        if (!oled_send_cmd(display_on, sizeof(display_on))) {
+            return sim_oled_is_on;
+        }
+        sim_oled_is_on = true;
+    }
+    return sim_oled_is_on;
+}
+static bool oled_off(void) {
+    static const uint8_t display_off[] = {0x00, 0xAE};
+    if (sim_oled_is_on) {
+        if (!oled_send_cmd(display_off, sizeof(display_off))) {
+            return sim_oled_is_on;
+        }
+        sim_oled_is_on = false;
+    }
+    return !sim_oled_is_on;
+}
+static void oled_render_dirty(bool all) {
+    oled_on();
+    if (all) {
+        sim_oled_render_dirty_all_calls++;
+        sim_oled_panel_on_during_last_flush = sim_oled_hw_panel_on;
+    }
+}
 static bool is_oled_on(void) { return sim_oled_is_on; }
 static uint8_t oled_set_brightness(uint8_t level) {
     sim_oled_brightness = level;
@@ -521,6 +579,62 @@ int main(int argc, char **argv) {
     assert(dynamic_keymap_reset_calls == 1);
     assert(via_eeprom_keymap[0][1][1] == KC_F12);
     dynamic_keymap_reset();
+
+    // 2b. Verify boot-time OLED blanking until first full frame is flushed
+    assert(oled_boot_blank == true);
+    assert(sim_oled_hw_panel_on == false);
+    {
+        static const uint8_t display_setup2[] = {0x00, 0xDA, 0x12, 0x81, 0xFF, 0xD9, 0xF1, 0xDB, 0x20, 0xA4, 0xA6, 0x2E, 0xAF};
+        static const uint8_t cmd_on[]         = {0x00, 0xAF};
+        static const uint8_t cmd_contrast[]   = {0x00, 0x81, 0xAF};
+        static const uint8_t cmd_off[]        = {0x00, 0xAE};
+
+        uint32_t i2c_before = sim_i2c_tx_count;
+        assert(oled_send_cmd(display_setup2, sizeof(display_setup2)));
+        assert(sim_i2c_tx_count == i2c_before + 1U);
+        assert(sim_i2c_last_len == sizeof(display_setup2) - 1U);
+        assert(sim_i2c_last_buf[sim_i2c_last_len - 1U] == 0x2EU);
+        assert(sim_oled_hw_panel_on == false);
+
+        i2c_before = sim_i2c_tx_count;
+        assert(oled_send_cmd(cmd_on, sizeof(cmd_on)));
+        assert(sim_i2c_tx_count == i2c_before);
+        assert(sim_oled_hw_panel_on == false);
+
+        i2c_before = sim_i2c_tx_count;
+        assert(oled_send_cmd(cmd_contrast, sizeof(cmd_contrast)));
+        assert(sim_i2c_tx_count == i2c_before + 1U);
+        assert(sim_i2c_last_len == 3U && sim_i2c_last_buf[2] == 0xAFU);
+        assert(sim_oled_hw_panel_on == false);
+
+        i2c_before = sim_i2c_tx_count;
+        assert(oled_send_cmd(cmd_off, sizeof(cmd_off)));
+        assert(sim_i2c_tx_count == i2c_before + 1U);
+        assert(sim_i2c_last_len == 2U && sim_i2c_last_buf[1] == 0xAEU);
+        assert(sim_oled_hw_panel_on == false);
+
+        // Stay blank while lights_disabled == true
+        lights_disabled = true;
+        oled_task_user();
+        assert(oled_boot_blank == true);
+        assert(sim_oled_hw_panel_on == false);
+        assert(sim_oled_render_dirty_all_calls == 0U);
+        lights_disabled = false;
+
+        // First real frame flushes all blocks while dark, then snaps panel ON even when oled_active started true
+        sim_oled_is_on = true;
+        oled_task_user();
+        assert(sim_oled_render_dirty_all_calls == 1U);
+        assert(sim_oled_panel_on_during_last_flush == false);
+        assert(oled_boot_blank == false);
+        assert(sim_oled_hw_panel_on == true);
+        assert(sim_oled_is_on == true);
+
+        // Subsequent frames do not re-trigger full boot flush
+        oled_task_user();
+        assert(sim_oled_render_dirty_all_calls == 1U);
+        assert(sim_oled_hw_panel_on == true);
+    }
 
     // 3. Render TRRS mode states + test TRRS wake propagation
     sim_transport_connected = true;
@@ -1317,8 +1431,15 @@ int main(int argc, char **argv) {
     last_usb_restart_valid = false;
     usb_unconfigured_active = false;
 
-    // 4k. Home Assistant Hex Lights button (_ADJUST Left F -> HA_HEX_TOGG -> RAW_MSG_HOST_ACTION)
+    // 4k. Home Assistant Hex Lights button (_ADJUST Left F & _LOWER Left B -> HA_HEX_TOGG -> RAW_MSG_HOST_ACTION)
     assert(keymaps[_ADJUST][2][4] == HA_HEX_TOGG);
+    assert(keymaps[_LOWER][3][5] == HA_HEX_TOGG);
+    assert(keymaps[_LOWER][1][0] == KC_TILD);
+    {
+        char tild_lbl[4];
+        format_keycode_label(KC_TILD, false, false, tild_lbl);
+        assert(tild_lbl[0] == '~' && tild_lbl[1] == '\0');
+    }
     char hx_lbl[4];
     format_keycode_label(HA_HEX_TOGG, false, false, hx_lbl);
     assert(hx_lbl[0] == CHAR_ICON_BULB && hx_lbl[1] == '\0');
@@ -1381,8 +1502,9 @@ int main(int argc, char **argv) {
     sim_is_left = true;
     sim_transport_connected = false;
 
-    // 4l. Windows Audio Output Switcher button (_ADJUST Left D -> WIN_AUD_SWP -> HOST_ACTION_AUDIO_SWAP & dynamic icon)
+    // 4l. Windows Audio Output Switcher button (_ADJUST Left D & _RAISE Right / -> WIN_AUD_SWP -> HOST_ACTION_AUDIO_SWAP & dynamic icon)
     assert(keymaps[_ADJUST][2][3] == WIN_AUD_SWP);
+    assert(keymaps[_RAISE][8][1] == WIN_AUD_SWP);
     char au_lbl[4];
     format_keycode_label(WIN_AUD_SWP, false, false, au_lbl);
     assert(au_lbl[0] == CHAR_ICON_SPEAKER && au_lbl[1] == '\0');
@@ -1715,6 +1837,8 @@ int main(int argc, char **argv) {
         assert(keymaps[_RAISE][7][5] == KC_PGUP);
         assert(keymaps[_RAISE][8][5] == KC_PGDN);
         assert(keymaps[_RAISE][5][0] == HOST_SYNC_SETUP);
+        assert(keymaps[_LOWER][4][4] == KC_ENT);
+        assert(keymaps[_RAISE][9][4] == KC_SPC);
         assert(keymaps[_ADJUST][0][1] == XXXXXXX);
     }
 
